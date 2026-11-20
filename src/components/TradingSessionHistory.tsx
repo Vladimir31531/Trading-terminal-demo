@@ -12,6 +12,7 @@ import type {
 } from '../domain/trading';
 import { CharacteristicFilterSelect } from './CharacteristicFilterSelect';
 import { TradeDateFilter } from './TradeDateFilter';
+import { TradePhotoPreview } from './TradePhotoPreview';
 import { Button } from './ui/button';
 import {
   Dialog,
@@ -272,6 +273,9 @@ function SessionHistory({
                     </div>
                   </th>
                 ))}
+                <th>Сомневался?</th>
+                <th>Комментарий</th>
+                <th>Фото</th>
                 {onDeleteTrade && <th aria-label="Удаление сделки" />}
               </tr>
             </thead>
@@ -301,6 +305,28 @@ function SessionHistory({
                       {trade.characteristics?.[characteristic.id] ?? '-'}
                     </td>
                   ))}
+                  <td>
+                    {trade.hesitated === undefined
+                      ? '-'
+                      : trade.hesitated
+                        ? 'Да'
+                        : 'Нет'}
+                  </td>
+                  <td>
+                    <div className="w-64 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                      {trade.comment || '-'}
+                    </div>
+                  </td>
+                  <td>
+                    {trade.photo ? (
+                      <TradePhotoPreview
+                        photo={trade.photo}
+                        ticket={trade.ticket}
+                      />
+                    ) : (
+                      '-'
+                    )}
+                  </td>
                   {onDeleteTrade && (
                     <td>
                       <Button
@@ -325,7 +351,7 @@ function SessionHistory({
                 <tr>
                   <td
                     colSpan={
-                      8 + characteristics.length + (onDeleteTrade ? 1 : 0)
+                      11 + characteristics.length + (onDeleteTrade ? 1 : 0)
                     }
                     className="trading-empty-row"
                   >

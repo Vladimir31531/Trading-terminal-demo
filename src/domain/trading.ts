@@ -26,7 +26,19 @@ export interface TradeOrder {
   takeProfit?: number;
 }
 
-export interface ClosedTrade {
+export interface TradePhoto {
+  name: string;
+  blob: Blob;
+}
+
+/** Optional on trades recorded before post-trade notes were introduced. */
+export interface TradeReviewDetails {
+  hesitated?: boolean;
+  comment?: string;
+  photo?: TradePhoto;
+}
+
+export interface ClosedTrade extends TradeReviewDetails {
   id: string;
   /** Missing on trades recorded before stable order/marker linkage was added. */
   orderId?: string;

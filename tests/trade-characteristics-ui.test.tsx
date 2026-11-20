@@ -89,7 +89,7 @@ describe('trade characteristic columns', () => {
         characteristics={characteristics}
       />,
     );
-    expect(html).toContain('colSpan="10"');
+    expect(html).toContain('colSpan="13"');
     expect(html).toContain('Закрытых сделок пока нет');
   });
 
@@ -129,7 +129,7 @@ describe('trade characteristic columns', () => {
         onDeleteTrade={async () => undefined}
       />,
     );
-    expect(html).toContain('colSpan="11"');
+    expect(html).toContain('colSpan="14"');
     expect(html).toContain('Закрытых сделок пока нет');
     expect(html).not.toContain('aria-label="Удалить сделку #');
   });
@@ -157,6 +157,63 @@ describe('trade characteristic columns', () => {
     expect(html).toContain('Показано 1 из 1');
     expect(html).toContain('value="buy market"');
     expect(html).toContain('value="manual"');
+  });
+
+  test('shows review columns and leaves legacy trade details empty', () => {
+    const html = renderToStaticMarkup(
+      <TradingSessionHistory
+        session={session}
+        trades={[trade]}
+        balanceHistory={[]}
+      />,
+    );
+    expect(html).toContain('<th>Сомневался?</th>');
+    expect(html).toContain('<th>Комментарий</th>');
+    expect(html).toContain('<th>Фото</th>');
+    expect(html).toContain('<td>-</td><td><div');
+    expect(html).not.toContain('Открыть фото сделки');
+    expect(html).not.toContain('<td>Нет</td>');
+  });
+
+  test('renders hesitation answers and preserves multiline comments as escaped text', () => {
+    const html = renderToStaticMarkup(
+      <TradingSessionHistory
+        session={session}
+        trades={[
+          { ...trade, hesitated: true, comment: '<script>\nВход по плану' },
+          { ...trade, id: 'confident', ticket: 2, hesitated: false },
+        ]}
+        balanceHistory={[]}
+      />,
+    );
+    expect(html).toContain('<td>Да</td>');
+    expect(html).toContain('<td>Нет</td>');
+    expect(html).toContain('&lt;script&gt;\nВход по плану');
+    expect(html).not.toContain('<script>');
+    expect(html).toContain('whitespace-pre-wrap');
+    expect(html).toContain('[overflow-wrap:anywhere]');
+  });
+
+  test('offers a ticket-labelled photo preview without embedding image data in the table', () => {
+    const html = renderToStaticMarkup(
+      <TradingSessionHistory
+        session={session}
+        trades={[
+          {
+            ...trade,
+            photo: {
+              name: 'chart.png',
+              blob: new Blob(['image bytes'], { type: 'image/png' }),
+            },
+          },
+        ]}
+        balanceHistory={[]}
+      />,
+    );
+    expect(html).toContain('aria-label="Открыть фото сделки #1"');
+    expect(html).not.toContain('<img');
+    expect(html).not.toContain('data:image');
+    expect(html).not.toContain('blob:');
   });
 
   test('keeps absent values distinct from literal preset values and exposes historic answers', () => {

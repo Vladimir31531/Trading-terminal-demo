@@ -328,6 +328,68 @@ describe('trading calculations and replay execution', () => {
     simulation.destroy();
   });
 
+  test('stores review notes and the original photo without allowing details to replace execution data', async () => {
+    const { simulation, trading, closedTrades, balanceEntries } =
+      createHarness();
+    await simulation.start();
+    trading.openMarket('buy', 0.01);
+    trading.closeOrder(trading.getSnapshot().orders[0].id);
+    const review = trading.getSnapshot().pendingTradeReviews?.[0];
+    if (!review) throw new Error('Expected a trade awaiting review.');
+    const details = {
+      hesitated: true,
+      comment: 'Вход по плану.\nЗакрытие вручную.',
+      photo: {
+        name: 'chart.png',
+        blob: new Blob(['photo bytes'], { type: 'image/png' }),
+      },
+      profit: 123_456,
+      sessionId: 'different-session',
+    };
+    await trading.saveTradeReview(
+      review.trade.id,
+      { setup: 'Отскок' },
+      details,
+    );
+
+    expect(closedTrades[0]).toMatchObject({
+      ...review.trade,
+      hesitated: true,
+      comment: details.comment,
+      characteristics: { setup: 'Отскок' },
+    });
+    expect(closedTrades[0].photo).not.toBe(details.photo);
+    expect(closedTrades[0].photo?.name).toBe('chart.png');
+    expect(closedTrades[0].photo?.blob.type).toBe('image/png');
+    expect(await closedTrades[0].photo?.blob.text()).toBe('photo bytes');
+    expect(balanceEntries[0]).toEqual(review.balanceEntry);
+    simulation.destroy();
+  });
+
+  test('keeps replay paused after saving a review even if Play was pressed while reviewing', async () => {
+    const { simulation, trading, frames, closedTrades } = createHarness();
+    await simulation.start();
+    trading.openMarket('buy', 0.01);
+    trading.closeOrder(trading.getSnapshot().orders[0].id);
+    const review = trading.getSnapshot().pendingTradeReviews?.[0];
+    if (!review) throw new Error('Expected a trade awaiting review.');
+    simulation.play();
+    frames.advance(60_000);
+    expect(simulation.getSnapshot().time).toBe(100);
+
+    await trading.saveTradeReview(review.trade.id, {}, { hesitated: false });
+    frames.advance(60_000);
+    expect(simulation.getSnapshot()).toMatchObject({
+      status: 'paused',
+      time: 100,
+    });
+    expect(closedTrades[0].hesitated).toBe(false);
+    simulation.play();
+    frames.advance(1000);
+    expect(simulation.getSnapshot().time).toBe(101);
+    simulation.destroy();
+  });
+
   test('interrupts a high-speed batch at the exact stop-loss second before future candles are shown', async () => {
     const { simulation, trading, frames, closedTrades, stagedReviews } =
       createHarness();
@@ -1147,20 +1209,36 @@ describe('trading calculations and replay execution', () => {
     await expect(trading.checkpoint()).rejects.toThrow(
       'Сначала заполните характеристики',
     );
+    const details = {
+      hesitated: true,
+      comment: 'Проверить повторное сохранение.',
+      photo: {
+        name: 'retry.webp',
+        blob: new Blob(['review photo'], { type: 'image/webp' }),
+      },
+    };
     await expect(
-      trading.saveTradeReview(review.trade.id, { setup: 'Breakout' }),
+      trading.saveTradeReview(review.trade.id, { setup: 'Breakout' }, details),
     ).rejects.toThrow('Storage is unavailable.');
     expect(trading.getSnapshot().pendingTradeReviews?.[0]).toBe(review);
     expect(closedTrades).toHaveLength(0);
     expect(trading.getSnapshot().finished).toBe(false);
     unavailable = false;
-    await trading.saveTradeReview(review.trade.id, { setup: 'Breakout' });
+    await trading.saveTradeReview(
+      review.trade.id,
+      { setup: 'Breakout' },
+      details,
+    );
     const checkpoint = await trading.checkpoint();
     await trading.checkpoint();
     expect(checkpoint.balanceSequence).toBe(1);
     expect(closedTrades).toHaveLength(1);
     expect(balanceEntries.map((entry) => entry.sequence)).toEqual([1]);
     expect(closedTrades[0].characteristics).toEqual({ setup: 'Breakout' });
+    expect(closedTrades[0].hesitated).toBe(true);
+    expect(closedTrades[0].comment).toBe(details.comment);
+    expect(closedTrades[0].photo).toEqual(details.photo);
+    expect(await closedTrades[0].photo?.blob.text()).toBe('review photo');
     expect(trading.getSnapshot().error).toBeUndefined();
     trading.detach();
     simulation.destroy();

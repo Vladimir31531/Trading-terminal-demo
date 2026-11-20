@@ -10,6 +10,7 @@ import {
   type TradeMarker,
   type TradeOrder,
   type TradeProtection,
+  type TradeReviewDetails,
   type TradeSide,
   type TradingCheckpoint,
   type TradingSession,
@@ -313,6 +314,7 @@ export class TradingEngine {
   async saveTradeReview(
     id: string,
     characteristics: Record<string, string>,
+    details: TradeReviewDetails = {},
   ): Promise<void> {
     if (this.deletingTrade) throw new Error('Дождитесь удаления сделки.');
     if (this.savingReview) throw new Error('Сделка уже сохраняется.');
@@ -324,7 +326,16 @@ export class TradingEngine {
       await this.flushWrites();
       if (this.snapshot.error) throw new Error(this.snapshot.error);
       await this.history.saveClosedTrade(
-        { ...review.trade, characteristics: { ...characteristics } },
+        {
+          ...review.trade,
+          characteristics: { ...characteristics },
+          hesitated: details.hesitated,
+          comment: details.comment,
+          photo: details.photo && {
+            name: details.photo.name,
+            blob: details.photo.blob,
+          },
+        },
         review.balanceEntry,
       );
       this.snapshot.pendingTradeReviews =
@@ -332,6 +343,8 @@ export class TradingEngine {
           (item) => item.trade.id !== id,
         );
       if (!this.snapshot.pendingTradeReviews?.length) {
+        // Play may have been pressed while the review window was minimized.
+        this.simulation?.pause();
         this.releaseReviewHold?.();
         this.releaseReviewHold = undefined;
       }
