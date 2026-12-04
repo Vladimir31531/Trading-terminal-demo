@@ -2,6 +2,14 @@ import type { Instrument, Timeframe } from './market';
 import type { SimulationCheckpoint, SimulationSettings } from './simulation';
 import type { TradingCheckpoint } from './trading';
 
+/** Enough for session lists; the complete checkpoint is fetched only on resume. */
+export interface SavedSimulationSummary {
+  sessionId: string;
+  instrument: Pick<Instrument, 'id' | 'ticker' | 'datasetId'>;
+  replay: Pick<SimulationCheckpoint, 'time'>;
+  savedAt: number;
+}
+
 /** State needed to continue the same trading session after reopening the app. */
 export interface SavedSimulation {
   sessionId: string;

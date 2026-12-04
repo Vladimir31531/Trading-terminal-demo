@@ -1,3 +1,6 @@
+import { isCloudMode } from './cloud-api';
+import { getCloudPreferences, saveCloudPreferences } from './cloud-preferences';
+
 const chartTimeZoneKey = 'terminal-demo:chart-time-zone';
 const defaultChartTimeZone = 'Europe/Chisinau';
 
@@ -13,7 +16,10 @@ function isValidTimeZone(value: string | null): value is string {
 
 export function loadChartTimeZone(storage?: Pick<Storage, 'getItem'>): string {
   try {
-    const saved = (storage ?? localStorage).getItem(chartTimeZoneKey);
+    const saved =
+      !storage && isCloudMode()
+        ? (getCloudPreferences().timeZone ?? null)
+        : (storage ?? localStorage).getItem(chartTimeZoneKey);
     return isValidTimeZone(saved) ? saved : defaultChartTimeZone;
   } catch (cause) {
     console.warn(
@@ -27,8 +33,9 @@ export function loadChartTimeZone(storage?: Pick<Storage, 'getItem'>): string {
 export function saveChartTimeZone(
   timeZone: string,
   storage?: Pick<Storage, 'setItem'>,
-): void {
+): void | Promise<void> {
   if (!isValidTimeZone(timeZone)) return;
+  if (!storage && isCloudMode()) return saveCloudPreferences({ timeZone });
   try {
     (storage ?? localStorage).setItem(chartTimeZoneKey, timeZone);
   } catch {

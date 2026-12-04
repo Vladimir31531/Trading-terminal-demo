@@ -172,7 +172,13 @@ async function launch() {
 }
 
 if (import.meta.main) {
-  await launch().catch((cause: unknown) => {
+  const start =
+    process.env.DATABASE_URL ||
+    process.env.PGHOST ||
+    process.env.DATABASE_PGHOST
+      ? (await import('./cloud/local')).launchCloudLocal
+      : launch;
+  await start().catch((cause: unknown) => {
     console.error(
       cause instanceof Error
         ? cause.message

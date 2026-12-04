@@ -6,3 +6,6 @@ dist/
 !tests/fixtures/*.csv
 .qa/
 .data/
+.env.*
+!.env.example
+.vercel/

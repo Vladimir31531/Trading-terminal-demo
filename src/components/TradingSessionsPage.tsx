@@ -1,6 +1,6 @@
 import { ArrowLeft, LoaderCircle, Play, Trash2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import type { SavedSimulation } from '../domain/saved-simulation';
+import type { SavedSimulationSummary } from '../domain/saved-simulation';
 import type { TradeCharacteristic } from '../domain/trade-characteristics';
 import type {
   BalanceHistoryEntry,
@@ -36,7 +36,7 @@ const moneyFormat = new Intl.NumberFormat('ru-RU', {
 interface Props {
   onBack: () => void;
   onBeforeDelete: (sessionId: string) => Promise<void>;
-  savedSimulations: readonly SavedSimulation[];
+  savedSimulations: readonly SavedSimulationSummary[];
   onResume: (sessionId: string) => Promise<void>;
   resumeDisabled?: boolean;
   onDeleteTrade?: (trade: ClosedTrade) => Promise<void>;

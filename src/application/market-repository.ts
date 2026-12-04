@@ -8,6 +8,8 @@ import type {
 } from '../domain/market';
 
 export interface MarketRepository {
+  /** Larger cloud pages hide round-trip latency while keeping replay memory bounded. */
+  readonly replayPageSize?: number;
   listSources(
     directoryId?: string,
     signal?: AbortSignal,

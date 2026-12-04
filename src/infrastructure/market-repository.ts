@@ -8,6 +8,8 @@ import type {
   ImportProgress,
   Instrument,
 } from '../domain/market';
+import { apiRequest, isCloudMode } from './cloud-api';
+import { importCloudMarket } from './cloud-market-import';
 
 const REQUEST_TIMEOUT_MS = 15_000;
 const DEFAULT_PAGE_SIZE = 800;
@@ -50,6 +52,7 @@ async function request(
   options: RequestInit = {},
   timeout = true,
 ): Promise<Response> {
+  if (isCloudMode()) return apiRequest(path, options);
   const signals = [
     options.signal,
     timeout ? AbortSignal.timeout(REQUEST_TIMEOUT_MS) : null,
@@ -108,6 +111,7 @@ async function importInstrument(
   onProgress: (progress: ImportProgress) => void,
   signal?: AbortSignal,
 ): Promise<Instrument> {
+  if (isCloudMode()) return importCloudMarket(input, onProgress, signal);
   const response = await request(
     '/api/imports',
     jsonOptions(
@@ -193,7 +197,15 @@ function saveDrawings(instrumentId: string, json: string): Promise<void> {
 }
 
 export const marketRepository: MarketRepository = {
+  get replayPageSize() {
+    return isCloudMode() ? 5000 : 800;
+  },
+
   listSources(directoryId, signal) {
+    if (isCloudMode())
+      return Promise.reject(
+        new Error('В облаке CSV выбирается с компьютера через окно загрузки.'),
+      );
     const query = new URLSearchParams();
     if (directoryId) query.set('directoryId', directoryId);
     return getJson<DirectoryListing>(`/api/files?${query}`, signal);

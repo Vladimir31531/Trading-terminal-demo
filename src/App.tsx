@@ -11,7 +11,14 @@ import {
   RefreshCw,
   Trash2,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { SimulationEngine } from './application/simulation-engine';
 import { withSimulationDrawings } from './application/simulation-market-repository';
 import { TradingEngine } from './application/trading-engine';
@@ -27,7 +34,7 @@ import { TradingSessionsPage } from './components/TradingSessionsPage';
 import { Button } from './components/ui/button';
 import { useSimulationShortcuts } from './components/use-simulation-shortcuts';
 import { type Instrument, TIMEFRAMES, type Timeframe } from './domain/market';
-import type { SavedSimulation } from './domain/saved-simulation';
+import type { SavedSimulationSummary } from './domain/saved-simulation';
 import {
   type SimulationSettings,
   validateSimulationSettings,
@@ -38,6 +45,7 @@ import {
   validateInitialBalance,
 } from './domain/trading';
 import { loadChartTimeZone } from './infrastructure/chart-preferences';
+import { isCloudMode } from './infrastructure/cloud-api';
 import { marketRepository } from './infrastructure/market-repository';
 import { tradingHistory } from './infrastructure/trading-history';
 import {
@@ -50,7 +58,7 @@ function dateRange(instrument: Instrument, dateFormat: Intl.DateTimeFormat) {
   return `${dateFormat.format(instrument.firstTime * 1000)} — ${dateFormat.format(instrument.lastTime * 1000)}`;
 }
 
-export default function App() {
+export default function App({ footerActions }: { footerActions?: ReactNode }) {
   const [instruments, setInstruments] = useState<Instrument[]>([]);
   const [selectedId, setSelectedId] = useState<string>();
   const [timeframe, setTimeframe] = useState<Timeframe>('1m');
@@ -76,9 +84,9 @@ export default function App() {
   const [simulationInstrument, setSimulationInstrument] =
     useState<Instrument>();
   const [drawingSeed, setDrawingSeed] = useState<string>();
-  const [savedSimulations, setSavedSimulations] = useState<SavedSimulation[]>(
-    [],
-  );
+  const [savedSimulations, setSavedSimulations] = useState<
+    SavedSimulationSummary[]
+  >([]);
   const [sessionBusy, setSessionBusy] = useState(false);
   const [sessionError, setSessionError] = useState<string>();
   const sessionOperation = useRef(false);
@@ -195,10 +203,18 @@ export default function App() {
     next.start();
   }
 
-  function updatePointValue(value: string) {
+  async function updatePointValue(value: string) {
     if (!selectedId) return;
     setPointValues((current) => new Map(current).set(selectedId, value));
-    savePointValue(selectedId, value);
+    try {
+      await savePointValue(selectedId, value);
+    } catch (cause) {
+      setSessionError(
+        cause instanceof Error
+          ? cause.message
+          : 'Не удалось сохранить цену пункта.',
+      );
+    }
   }
 
   async function stopSimulation() {
@@ -529,12 +545,23 @@ export default function App() {
             <span>Торговые сессии</span>
           </button>
           <div className="sidebar-footer">
-            <HardDrive size={15} strokeWidth={1.5} />
+            {isCloudMode() ? (
+              <Database size={15} strokeWidth={1.5} />
+            ) : (
+              <HardDrive size={15} strokeWidth={1.5} />
+            )}
             <div>
-              <strong>На этом устройстве</strong>
-              <span>История читается с диска</span>
+              <strong>
+                {isCloudMode() ? 'Личное облако' : 'На этом устройстве'}
+              </strong>
+              <span>
+                {isCloudMode()
+                  ? 'Данные доступны с любого устройства'
+                  : 'История читается с диска'}
+              </span>
             </div>
           </div>
+          {footerActions}
         </aside>
         <main className="main-panel">
           {page === 'sessions' ? (
@@ -690,7 +717,11 @@ export default function App() {
                     <div className="empty-copy">
                       <span className="eyebrow">ВАШ РЫНОК. ВАША ИСТОРИЯ.</span>
                       <h2>Всё начинается с графика</h2>
-                      <p>Добавьте инструмент и подключите CSV с диска.</p>
+                      <p>
+                        {isCloudMode()
+                          ? 'Добавьте инструмент и загрузите CSV в облако.'
+                          : 'Добавьте инструмент и подключите CSV с диска.'}
+                      </p>
                     </div>
                     <Button
                       className="empty-import"

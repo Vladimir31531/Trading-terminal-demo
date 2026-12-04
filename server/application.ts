@@ -136,6 +136,8 @@ export function createApplication(
           );
         const url = new URL(request.url);
         const path = url.pathname;
+        if (path === '/api/config' && request.method === 'GET')
+          return json({ mode: 'local' });
         if (!path.startsWith('/api/')) return await servePage(request);
         if (request.method === 'GET' && path === '/api/health')
           return json(identity);

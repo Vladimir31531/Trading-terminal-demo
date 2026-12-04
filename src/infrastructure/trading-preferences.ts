@@ -1,3 +1,6 @@
+import { isCloudMode } from './cloud-api';
+import { getCloudPreferences, saveCloudPreferences } from './cloud-preferences';
+
 const pointValueKeyPrefix = 'terminal-demo:point-value-per-001:';
 
 export function loadPointValue(
@@ -5,9 +8,10 @@ export function loadPointValue(
   storage?: Pick<Storage, 'getItem'>,
 ): string {
   try {
-    const saved = (storage ?? localStorage).getItem(
-      pointValueKeyPrefix + instrumentId,
-    );
+    const saved =
+      !storage && isCloudMode()
+        ? getCloudPreferences().pointValues?.[instrumentId]
+        : (storage ?? localStorage).getItem(pointValueKeyPrefix + instrumentId);
     const value = Number(saved);
     return Number.isFinite(value) && value > 0 ? String(value) : '1';
   } catch (cause) {
@@ -20,9 +24,13 @@ export function savePointValue(
   instrumentId: string,
   draft: string,
   storage?: Pick<Storage, 'setItem'>,
-): void {
+): void | Promise<void> {
   const value = Number(draft);
   if (!Number.isFinite(value) || value <= 0) return;
+  if (!storage && isCloudMode())
+    return saveCloudPreferences({
+      pointValues: { [instrumentId]: String(value) },
+    });
   try {
     (storage ?? localStorage).setItem(
       pointValueKeyPrefix + instrumentId,

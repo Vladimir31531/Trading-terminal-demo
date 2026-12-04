@@ -26,10 +26,9 @@ export interface TradeOrder {
   takeProfit?: number;
 }
 
-export interface TradePhoto {
-  name: string;
-  blob: Blob;
-}
+export type TradePhoto =
+  | { name: string; blob: Blob; url?: never }
+  | { name: string; url: string; blob?: never };
 
 /** Optional on trades recorded before post-trade notes were introduced. */
 export interface TradeReviewDetails {

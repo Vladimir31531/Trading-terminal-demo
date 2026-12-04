@@ -331,10 +331,7 @@ export class TradingEngine {
           characteristics: { ...characteristics },
           hesitated: details.hesitated,
           comment: details.comment,
-          photo: details.photo && {
-            name: details.photo.name,
-            blob: details.photo.blob,
-          },
+          photo: details.photo && { ...details.photo },
         },
         review.balanceEntry,
       );

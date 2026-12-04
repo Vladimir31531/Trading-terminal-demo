@@ -360,8 +360,8 @@ describe('trading calculations and replay execution', () => {
     });
     expect(closedTrades[0].photo).not.toBe(details.photo);
     expect(closedTrades[0].photo?.name).toBe('chart.png');
-    expect(closedTrades[0].photo?.blob.type).toBe('image/png');
-    expect(await closedTrades[0].photo?.blob.text()).toBe('photo bytes');
+    expect(closedTrades[0].photo?.blob?.type).toBe('image/png');
+    expect(await closedTrades[0].photo?.blob?.text()).toBe('photo bytes');
     expect(balanceEntries[0]).toEqual(review.balanceEntry);
     simulation.destroy();
   });
@@ -1238,7 +1238,7 @@ describe('trading calculations and replay execution', () => {
     expect(closedTrades[0].hesitated).toBe(true);
     expect(closedTrades[0].comment).toBe(details.comment);
     expect(closedTrades[0].photo).toEqual(details.photo);
-    expect(await closedTrades[0].photo?.blob.text()).toBe('review photo');
+    expect(await closedTrades[0].photo?.blob?.text()).toBe('review photo');
     expect(trading.getSnapshot().error).toBeUndefined();
     trading.detach();
     simulation.destroy();

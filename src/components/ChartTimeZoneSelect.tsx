@@ -19,16 +19,16 @@ export function ChartTimeZoneSelect({ value, onChange }: Props) {
     return ['UTC', ...Array.from(zones).sort()];
   }, [value]);
 
-  function changeTimeZone(timeZone: string) {
+  async function changeTimeZone(timeZone: string) {
     onChange(timeZone);
     try {
-      saveChartTimeZone(timeZone);
+      await saveChartTimeZone(timeZone);
       setError(undefined);
     } catch (cause) {
       setError(
         cause instanceof Error
           ? cause.message
-          : 'Не удалось сохранить часовой пояс графика в браузере.',
+          : 'Не удалось сохранить часовой пояс графика.',
       );
     }
   }
@@ -40,7 +40,7 @@ export function ChartTimeZoneSelect({ value, onChange }: Props) {
         title="Часовой пояс графика"
         size="sm"
         value={value}
-        onChange={(event) => changeTimeZone(event.target.value)}
+        onChange={(event) => void changeTimeZone(event.target.value)}
       >
         {timeZones.map((timeZone) => (
           <NativeSelectOption key={timeZone} value={timeZone}>

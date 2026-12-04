@@ -1,429 +1,354 @@
-import Dexie, { liveQuery, type Table } from 'dexie';
-import type { SavedSimulation } from '../domain/saved-simulation';
-import {
-  normalizeTradeCharacteristic,
-  type TradeCharacteristic,
-  validateTradeCharacteristicSelections,
-} from '../domain/trade-characteristics';
-import {
-  recalculateTradeDeletion,
-  removeClosedTradeFromSnapshot,
-} from '../domain/trade-deletion';
+import type {
+  SavedSimulation,
+  SavedSimulationSummary,
+} from '../domain/saved-simulation';
+import type { TradeCharacteristic } from '../domain/trade-characteristics';
 import type {
   BalanceHistoryEntry,
   ClosedTrade,
   PendingTradeReview,
+  TradePhoto,
   TradingSession,
   TradingSessionSummary,
 } from '../domain/trading';
+import { apiRequest, getJson, isCloudMode, postJson } from './cloud-api';
 
-class TradingDatabase extends Dexie {
-  sessions!: Table<TradingSession, string>;
-  trades!: Table<ClosedTrade, string>;
-  balanceHistory!: Table<BalanceHistoryEntry, string>;
-  suspendedSimulations!: Table<SavedSimulation, string>;
-  tradeCharacteristics!: Table<TradeCharacteristic, string>;
-  pendingTradeReviews!: Table<PendingTradeReview, string>;
+type LegacyHistory = typeof import('./legacy-trading-history').tradingHistory;
+type Resource =
+  | 'sessions'
+  | 'reviews'
+  | 'characteristics'
+  | 'checkpoints'
+  | 'trades'
+  | 'balance';
+const POLL_INTERVAL_MS = 15_000;
+const PHOTO_PART_BYTES = 750 * 1024;
+const observers = new Map<string, CloudObserver>();
 
-  constructor() {
-    super('terminal-demo-trading');
-    this.version(1).stores({
-      sessions: 'id, instrumentId, startedAt, endedAt',
-      trades: 'id, sessionId, [sessionId+openedAt], instrumentId',
+function localHistory(): Promise<LegacyHistory> {
+  return import('./legacy-trading-history').then(
+    (module) => module.tradingHistory,
+  );
+}
+
+function watchLocal(
+  start: (history: LegacyHistory) => () => void,
+  onError: (cause: unknown) => void,
+): () => void {
+  let stopped = false;
+  let unsubscribe: (() => void) | undefined;
+  void localHistory()
+    .then((history) => {
+      if (!stopped) unsubscribe = start(history);
+    })
+    .catch((cause: unknown) => {
+      if (!stopped) onError(cause);
     });
-    this.version(2).stores({
-      sessions: 'id, instrumentId, startedAt, endedAt',
-      trades: 'id, sessionId, [sessionId+openedAt], instrumentId',
-      balanceHistory: 'id, sessionId, [sessionId+sequence]',
-    });
-    this.version(3).stores({
-      sessions: 'id, instrumentId, startedAt, endedAt',
-      trades: 'id, sessionId, [sessionId+openedAt], instrumentId',
-      balanceHistory: 'id, sessionId, [sessionId+sequence]',
-      suspendedSimulations: 'sessionId, savedAt',
-    });
-    this.version(4).stores({
-      tradeCharacteristics: 'id, createdAt',
-      pendingTradeReviews: 'trade.id, trade.sessionId',
-    });
+  return () => {
+    stopped = true;
+    unsubscribe?.();
+  };
+}
+
+interface ObserverListener {
+  onChange: (items: unknown[]) => void;
+  onError: (cause: unknown) => void;
+}
+
+class CloudObserver {
+  readonly listeners = new Set<ObserverListener>();
+  private controller?: AbortController;
+  private timer?: ReturnType<typeof setTimeout>;
+  private running = false;
+  private dirty = false;
+  private items?: unknown[];
+  private serialized?: string;
+
+  constructor(private readonly path: string) {
+    if (typeof document !== 'undefined')
+      document.addEventListener('visibilitychange', this.visible);
+  }
+
+  private readonly visible = () => {
+    if (!document.hidden) this.refresh();
+  };
+
+  refresh = (): void => {
+    this.dirty = true;
+    if (
+      this.running ||
+      !this.listeners.size ||
+      (typeof document !== 'undefined' && document.hidden)
+    )
+      return;
+    clearTimeout(this.timer);
+    void this.load();
+  };
+
+  private async load(): Promise<void> {
+    this.running = true;
+    const controller = new AbortController();
+    this.controller = controller;
+    try {
+      do {
+        this.dirty = false;
+        const items: unknown[] = [];
+        let cursor: string | undefined;
+        do {
+          const response = await apiRequest(
+            `${this.path}${cursor === undefined ? '' : `&cursor=${encodeURIComponent(cursor)}`}`,
+            { signal: controller.signal },
+          );
+          const page = (await response.json()) as {
+            items: unknown[];
+            nextCursor?: string;
+          };
+          items.push(...page.items);
+          if (page.nextCursor === cursor && cursor !== undefined)
+            throw new Error('Сервер повторил страницу истории.');
+          cursor = page.nextCursor;
+        } while (cursor !== undefined);
+        if (!this.dirty && !controller.signal.aborted) {
+          const serialized = JSON.stringify(items);
+          this.items = items;
+          if (serialized !== this.serialized) {
+            this.serialized = serialized;
+            for (const listener of this.listeners) listener.onChange(items);
+          }
+        }
+      } while (this.dirty && !controller.signal.aborted && this.listeners.size);
+    } catch (cause) {
+      if (!controller.signal.aborted)
+        for (const listener of this.listeners) listener.onError(cause);
+    } finally {
+      this.running = false;
+      this.controller = undefined;
+      if (this.listeners.size)
+        this.timer = setTimeout(this.refresh, POLL_INTERVAL_MS);
+    }
+  }
+
+  subscribe(listener: ObserverListener): () => void {
+    this.listeners.add(listener);
+    if (this.items) listener.onChange(this.items);
+    else if (!this.running) this.refresh();
+    return () => {
+      this.listeners.delete(listener);
+      if (!this.listeners.size) {
+        clearTimeout(this.timer);
+        this.controller?.abort();
+        if (typeof document !== 'undefined')
+          document.removeEventListener('visibilitychange', this.visible);
+        observers.delete(this.path);
+      }
+    };
   }
 }
 
-const database = new TradingDatabase();
+function watchCloud<T>(
+  resource: Resource,
+  onChange: (items: T[]) => void,
+  onError: (cause: unknown) => void,
+  sessionId?: string,
+): () => void {
+  const query = new URLSearchParams({ resource });
+  if (sessionId) query.set('sessionId', sessionId);
+  const path = `/api/history?${query}`;
+  let observer = observers.get(path);
+  if (!observer) {
+    observer = new CloudObserver(path);
+    observers.set(path, observer);
+  }
+  return observer.subscribe({
+    onChange: (items) => onChange(items as T[]),
+    onError,
+  });
+}
+
+export function invalidateCloudHistory(): void {
+  for (const observer of observers.values()) observer.refresh();
+}
+
+async function mutate<T = void>(
+  action: string,
+  ...args: unknown[]
+): Promise<T> {
+  const result = await postJson<T>('/api/history', { action, args });
+  invalidateCloudHistory();
+  return result;
+}
+
+/** Files stay binary and are uploaded in requests smaller than the function limit. */
+export async function uploadCloudPhoto(
+  tradeId: string,
+  photo: TradePhoto,
+): Promise<TradePhoto> {
+  if (!photo.blob) return photo;
+  const blob = photo.blob;
+  if (!blob.size) throw new Error('Файл фото пуст.');
+  const parts = Math.ceil(blob.size / PHOTO_PART_BYTES);
+  const uploadId = crypto.randomUUID();
+  const path = `/api/history/photos/${encodeURIComponent(tradeId)}`;
+  for (let part = 0; part < parts; part++) {
+    const query = new URLSearchParams({
+      part: String(part),
+      parts: String(parts),
+      name: photo.name,
+      type: blob.type || 'image/png',
+      uploadId,
+    });
+    await apiRequest(`${path}?${query}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: blob.slice(part * PHOTO_PART_BYTES, (part + 1) * PHOTO_PART_BYTES),
+    });
+  }
+  return { name: photo.name, url: path };
+}
 
 export const tradingHistory = {
   watchCharacteristics(
-    onChange: (characteristics: TradeCharacteristic[]) => void,
+    onChange: (items: TradeCharacteristic[]) => void,
     onError: (cause: unknown) => void,
   ): () => void {
-    const subscription = liveQuery(() =>
-      database.tradeCharacteristics.orderBy('createdAt').toArray(),
-    ).subscribe({ next: onChange, error: onError });
-    return () => subscription.unsubscribe();
+    return isCloudMode()
+      ? watchCloud('characteristics', onChange, onError)
+      : watchLocal(
+          (history) => history.watchCharacteristics(onChange, onError),
+          onError,
+        );
   },
-
-  async saveCharacteristic(characteristic: TradeCharacteristic): Promise<void> {
-    const normalized = normalizeTradeCharacteristic(characteristic);
-    await database.transaction(
-      'rw',
-      database.tradeCharacteristics,
-      async () => {
-        const characteristics = await database.tradeCharacteristics.toArray();
-        if (
-          characteristics.some(
-            (item) =>
-              item.id !== normalized.id &&
-              item.name.toLocaleLowerCase() ===
-                normalized.name.toLocaleLowerCase(),
-          )
-        )
-          throw new Error('Характеристика с таким названием уже существует.');
-        await database.tradeCharacteristics.put(normalized);
-      },
-    );
+  async saveCharacteristic(value: TradeCharacteristic): Promise<void> {
+    if (!isCloudMode()) return (await localHistory()).saveCharacteristic(value);
+    await mutate('saveCharacteristic', value);
   },
-
   async deleteCharacteristic(id: string): Promise<void> {
-    // Recorded selections stay on their trades when a definition is removed.
-    await database.tradeCharacteristics.delete(id);
+    if (!isCloudMode()) return (await localHistory()).deleteCharacteristic(id);
+    await mutate('deleteCharacteristic', id);
   },
-
-  async stageClosedTrade(review: PendingTradeReview): Promise<void> {
-    const { trade, balanceEntry } = review;
-    if (
-      balanceEntry.sessionId !== trade.sessionId ||
-      balanceEntry.tradeId !== trade.id
-    )
-      throw new Error('Запись баланса не соответствует закрытой сделке.');
-    await database.transaction(
-      'rw',
-      database.sessions,
-      database.trades,
-      database.pendingTradeReviews,
-      async () => {
-        if (!(await database.sessions.get(trade.sessionId)))
-          throw new Error('Торговая сессия больше не существует.');
-        if (
-          !(await database.trades.get(trade.id)) &&
-          !(await database.pendingTradeReviews.get(trade.id))
-        )
-          await database.pendingTradeReviews.add(review);
-      },
-    );
+  async stageClosedTrade(value: PendingTradeReview): Promise<void> {
+    if (!isCloudMode()) return (await localHistory()).stageClosedTrade(value);
+    await mutate('stageClosedTrade', value);
   },
-
   watchPendingTradeReviews(
-    onChange: (reviews: PendingTradeReview[]) => void,
+    onChange: (items: PendingTradeReview[]) => void,
     onError: (cause: unknown) => void,
   ): () => void {
-    const subscription = liveQuery(async () => {
-      const reviews = await database.pendingTradeReviews.toArray();
-      return reviews.sort(
-        (left, right) =>
-          left.trade.sessionId.localeCompare(right.trade.sessionId) ||
-          left.balanceEntry.sequence - right.balanceEntry.sequence,
-      );
-    }).subscribe({ next: onChange, error: onError });
-    return () => subscription.unsubscribe();
+    return isCloudMode()
+      ? watchCloud('reviews', onChange, onError)
+      : watchLocal(
+          (history) => history.watchPendingTradeReviews(onChange, onError),
+          onError,
+        );
   },
-
-  async startSession(session: TradingSession): Promise<void> {
-    const { initialBalance, simulationStartTime } = session;
-    if (
-      initialBalance === undefined ||
-      !Number.isFinite(initialBalance) ||
-      initialBalance <= 0 ||
-      simulationStartTime === undefined ||
-      !Number.isFinite(simulationStartTime)
-    ) {
-      throw new Error('Укажите начальный баланс и время начала симуляции.');
-    }
-    await database.transaction(
-      'rw',
-      database.sessions,
-      database.balanceHistory,
-      async () => {
-        await database.sessions.add(session);
-        await database.balanceHistory.add({
-          id: crypto.randomUUID(),
-          sessionId: session.id,
-          sequence: 0,
-          time: simulationStartTime,
-          kind: 'initial',
-          change: initialBalance,
-          balance: initialBalance,
-        });
-      },
+  async startSession(value: TradingSession): Promise<void> {
+    if (!isCloudMode()) return (await localHistory()).startSession(value);
+    await mutate('startSession', value);
+  },
+  async finishSession(id: string, endedAt: number): Promise<void> {
+    if (!isCloudMode())
+      return (await localHistory()).finishSession(id, endedAt);
+    await mutate('finishSession', id, endedAt);
+  },
+  async saveSimulation(value: SavedSimulation): Promise<void> {
+    if (!isCloudMode()) return (await localHistory()).saveSimulation(value);
+    await mutate('saveSimulation', value);
+  },
+  async getSavedSimulation(id: string): Promise<SavedSimulation | undefined> {
+    if (!isCloudMode()) return (await localHistory()).getSavedSimulation(id);
+    return (
+      (await getJson<SavedSimulation | null>(
+        `/api/history?resource=checkpoint&id=${encodeURIComponent(id)}`,
+      )) ?? undefined
     );
   },
-
-  async finishSession(sessionId: string, endedAt: number): Promise<void> {
-    await database.transaction(
-      'rw',
-      database.sessions,
-      database.suspendedSimulations,
-      async () => {
-        await database.sessions.update(sessionId, {
-          endedAt: Date.now(),
-          simulationEndTime: endedAt / 1000,
-        });
-        await database.suspendedSimulations.delete(sessionId);
-      },
-    );
-  },
-
-  async saveSimulation(saved: SavedSimulation): Promise<void> {
-    await database.transaction(
-      'rw',
-      database.sessions,
-      database.suspendedSimulations,
-      async () => {
-        const session = await database.sessions.get(saved.sessionId);
-        if (!session) throw new Error('Торговая сессия больше не существует.');
-        if (session.endedAt !== undefined)
-          throw new Error('Завершённую торговую сессию нельзя приостановить.');
-        if (
-          saved.trading.snapshot.sessionId !== session.id ||
-          saved.instrument.id !== session.instrumentId ||
-          saved.instrument.datasetId !== session.datasetId
-        ) {
-          throw new Error(
-            'Состояние симуляции не соответствует торговой сессии.',
-          );
-        }
-        await database.suspendedSimulations.put(saved);
-      },
-    );
-  },
-
-  async getSavedSimulation(
-    sessionId: string,
-  ): Promise<SavedSimulation | undefined> {
-    return database.suspendedSimulations.get(sessionId);
-  },
-
   watchSavedSimulations(
-    onChange: (simulations: SavedSimulation[]) => void,
+    onChange: (items: SavedSimulationSummary[]) => void,
     onError: (cause: unknown) => void,
   ): () => void {
-    const subscription = liveQuery(() =>
-      database.suspendedSimulations.orderBy('savedAt').reverse().toArray(),
-    ).subscribe({ next: onChange, error: onError });
-    return () => subscription.unsubscribe();
+    return isCloudMode()
+      ? watchCloud('checkpoints', onChange, onError)
+      : watchLocal(
+          (history) => history.watchSavedSimulations(onChange, onError),
+          onError,
+        );
   },
-
-  async claimSavedSimulation(
-    sessionId: string,
-    savedAt: number,
-  ): Promise<void> {
-    await database.transaction(
-      'rw',
-      database.sessions,
-      database.suspendedSimulations,
-      async () => {
-        const saved = await database.suspendedSimulations.get(sessionId);
-        const session = await database.sessions.get(sessionId);
-        if (!saved || saved.savedAt !== savedAt) {
-          throw new Error(
-            'Симуляция уже продолжена или сохранена в другой вкладке. Обновите список.',
-          );
-        }
-        if (!session || session.endedAt !== undefined)
-          throw new Error('Торговая сессия уже завершена или удалена.');
-        await database.suspendedSimulations.delete(sessionId);
-      },
-    );
+  async claimSavedSimulation(id: string, savedAt: number): Promise<void> {
+    if (!isCloudMode())
+      return (await localHistory()).claimSavedSimulation(id, savedAt);
+    await mutate('claimSavedSimulation', id, savedAt);
   },
-
   async saveClosedTrade(
-    trade: ClosedTrade,
+    value: ClosedTrade,
     entry: BalanceHistoryEntry,
   ): Promise<void> {
-    if (entry.sessionId !== trade.sessionId || entry.tradeId !== trade.id) {
-      throw new Error('Запись баланса не соответствует закрытой сделке.');
-    }
-    await database.transaction(
-      'rw',
-      database.sessions,
-      database.trades,
-      database.balanceHistory,
-      database.pendingTradeReviews,
-      database.tradeCharacteristics,
-      async () => {
-        const session = await database.sessions.get(trade.sessionId);
-        if (!session) throw new Error('Торговая сессия больше не существует.');
-        if (await database.trades.get(trade.id)) {
-          await database.pendingTradeReviews.delete(trade.id);
-          return;
-        }
-        const pending = await database.pendingTradeReviews.get(trade.id);
-        if (!pending || pending.trade.sessionId !== trade.sessionId)
-          throw new Error(
-            'Сделка уже удалена или больше не ожидает сохранения.',
-          );
-        if (trade.characteristics !== undefined)
-          validateTradeCharacteristicSelections(
-            await database.tradeCharacteristics.toArray(),
-            trade.characteristics,
-          );
-        await database.trades.add(trade);
-        await database.balanceHistory.add(entry);
-        await database.sessions.update(trade.sessionId, {
-          tradeCount: session.tradeCount + 1,
-          totalProfit: session.totalProfit + trade.profit,
-          balance: entry.balance,
-        });
-        await database.pendingTradeReviews.delete(trade.id);
-      },
-    );
+    if (!isCloudMode())
+      return (await localHistory()).saveClosedTrade(value, entry);
+    const trade = value.photo
+      ? { ...value, photo: await uploadCloudPhoto(value.id, value.photo) }
+      : value;
+    await mutate('saveClosedTrade', trade, entry);
   },
-
   async deleteClosedTrade(
     sessionId: string,
     tradeId: string,
   ): Promise<ClosedTrade | undefined> {
-    return database.transaction(
-      'rw',
-      database.sessions,
-      database.trades,
-      database.balanceHistory,
-      database.suspendedSimulations,
-      database.pendingTradeReviews,
-      async () => {
-        const removed = await database.trades.get(tradeId);
-        if (!removed || removed.sessionId !== sessionId) return;
-        const session = await database.sessions.get(sessionId);
-        if (!session) throw new Error('Торговая сессия больше не существует.');
-        const [trades, entries, saved, reviews] = await Promise.all([
-          database.trades.where('sessionId').equals(sessionId).toArray(),
-          database.balanceHistory
-            .where('sessionId')
-            .equals(sessionId)
-            .toArray(),
-          database.suspendedSimulations.get(sessionId),
-          database.pendingTradeReviews
-            .where('trade.sessionId')
-            .equals(sessionId)
-            .toArray(),
-        ]);
-        const updated = recalculateTradeDeletion(
-          session,
-          removed,
-          trades.filter((trade) => trade.id !== tradeId),
-          entries,
-        );
-        await database.trades.delete(tradeId);
-        await database.balanceHistory.bulkDelete(
-          entries
-            .filter((entry) => entry.tradeId === tradeId)
-            .map((entry) => entry.id),
-        );
-        if (updated.balanceHistory.length)
-          await database.balanceHistory.bulkPut(updated.balanceHistory);
-        await database.sessions.put(updated.session);
-        await database.pendingTradeReviews.delete(tradeId);
-        const remainingReviews = reviews
-          .filter((review) => review.trade.id !== tradeId)
-          .map((review) => ({
-            ...review,
-            balanceEntry: {
-              ...review.balanceEntry,
-              balance: review.balanceEntry.balance - removed.profit,
-            },
-          }));
-        if (remainingReviews.length)
-          await database.pendingTradeReviews.bulkPut(remainingReviews);
-        if (saved) {
-          await database.suspendedSimulations.put({
-            ...saved,
-            trading: {
-              ...saved.trading,
-              snapshot: removeClosedTradeFromSnapshot(
-                saved.trading.snapshot,
-                removed,
-              ),
-            },
-            // A prepared resume must not claim its now-stale snapshot.
-            savedAt: Math.max(Date.now(), saved.savedAt + 1),
-          });
-        }
-        return removed;
-      },
+    if (!isCloudMode())
+      return (await localHistory()).deleteClosedTrade(sessionId, tradeId);
+    return (
+      (await mutate<ClosedTrade | null>(
+        'deleteClosedTrade',
+        sessionId,
+        tradeId,
+      )) ?? undefined
     );
   },
-
   watchSessions(
-    onChange: (sessions: TradingSessionSummary[]) => void,
+    onChange: (items: TradingSessionSummary[]) => void,
     onError: (cause: unknown) => void,
   ): () => void {
-    const subscription = liveQuery(() =>
-      database.sessions.orderBy('startedAt').reverse().toArray(),
-    ).subscribe({ next: onChange, error: onError });
-    return () => subscription.unsubscribe();
+    return isCloudMode()
+      ? watchCloud('sessions', onChange, onError)
+      : watchLocal(
+          (history) => history.watchSessions(onChange, onError),
+          onError,
+        );
   },
-
   async getSession(id: string): Promise<TradingSession | undefined> {
-    return database.sessions.get(id);
+    if (!isCloudMode()) return (await localHistory()).getSession(id);
+    return (
+      (await getJson<TradingSession | null>(
+        `/api/history?resource=session&id=${encodeURIComponent(id)}`,
+      )) ?? undefined
+    );
   },
-
   watchTrades(
     sessionId: string,
-    onChange: (trades: ClosedTrade[]) => void,
+    onChange: (items: ClosedTrade[]) => void,
     onError: (cause: unknown) => void,
   ): () => void {
-    const subscription = liveQuery(() =>
-      database.trades
-        .where('[sessionId+openedAt]')
-        .between([sessionId, Dexie.minKey], [sessionId, Dexie.maxKey])
-        .sortBy('openedAt'),
-    ).subscribe({
-      next: (trades) =>
-        onChange(
-          trades.sort(
-            (left, right) =>
-              left.openedAt - right.openedAt || left.ticket - right.ticket,
-          ),
-        ),
-      error: onError,
-    });
-    return () => subscription.unsubscribe();
+    return isCloudMode()
+      ? watchCloud('trades', onChange, onError, sessionId)
+      : watchLocal(
+          (history) => history.watchTrades(sessionId, onChange, onError),
+          onError,
+        );
   },
-
   watchBalanceHistory(
     sessionId: string,
-    onChange: (entries: BalanceHistoryEntry[]) => void,
+    onChange: (items: BalanceHistoryEntry[]) => void,
     onError: (cause: unknown) => void,
   ): () => void {
-    const subscription = liveQuery(() =>
-      database.balanceHistory
-        .where('[sessionId+sequence]')
-        .between([sessionId, Dexie.minKey], [sessionId, Dexie.maxKey])
-        .toArray(),
-    ).subscribe({ next: onChange, error: onError });
-    return () => subscription.unsubscribe();
+    return isCloudMode()
+      ? watchCloud('balance', onChange, onError, sessionId)
+      : watchLocal(
+          (history) =>
+            history.watchBalanceHistory(sessionId, onChange, onError),
+          onError,
+        );
   },
-
-  async deleteSession(sessionId: string): Promise<void> {
-    await database.transaction(
-      'rw',
-      database.sessions,
-      database.trades,
-      database.balanceHistory,
-      database.suspendedSimulations,
-      database.pendingTradeReviews,
-      async () => {
-        await database.trades.where('sessionId').equals(sessionId).delete();
-        await database.balanceHistory
-          .where('sessionId')
-          .equals(sessionId)
-          .delete();
-        await database.suspendedSimulations.delete(sessionId);
-        await database.pendingTradeReviews
-          .where('trade.sessionId')
-          .equals(sessionId)
-          .delete();
-        await database.sessions.delete(sessionId);
-      },
-    );
+  async deleteSession(id: string): Promise<void> {
+    if (!isCloudMode()) return (await localHistory()).deleteSession(id);
+    await mutate('deleteSession', id);
   },
 };

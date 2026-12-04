@@ -1,7 +1,9 @@
 import { Check, FileText, LoaderCircle, Upload, X } from 'lucide-react';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
 import type { MarketRepository } from '../application/market-repository';
+import { validateCsvFile } from '../domain/csv-validation';
 import type { ImportProgress, Instrument, SourceFile } from '../domain/market';
+import { isCloudMode } from '../infrastructure/cloud-api';
 import { readableFileSize, SourcePicker } from './SourcePicker';
 import { Button } from './ui/button';
 import {
@@ -33,6 +35,10 @@ export function InstrumentDialog({
   const [ticker, setTicker] = useState('');
   const [pointSize, setPointSize] = useState('0.001');
   const [file, setFile] = useState<SourceFile>();
+  const [browserFile, setBrowserFile] = useState<File>();
+  const uploadInput = useRef<HTMLInputElement>(null);
+  const cloud = isCloudMode();
+  const selectedFile = cloud ? browserFile : file;
   const [pickerOpen, setPickerOpen] = useState(false);
   const [error, setError] = useState<string>();
   const [progress, setProgress] = useState<ImportProgress>();
@@ -49,6 +55,7 @@ export function InstrumentDialog({
         ),
       );
       setFile(undefined);
+      setBrowserFile(undefined);
       setError(undefined);
       setProgress(undefined);
       setPickerOpen(false);
@@ -84,7 +91,7 @@ export function InstrumentDialog({
       setError('Размер одного пункта должен быть числом больше нуля.');
       return;
     }
-    if (!instrument && !file) {
+    if (!instrument && !selectedFile) {
       setError('Выберите CSV с историей инструмента.');
       return;
     }
@@ -94,11 +101,12 @@ export function InstrumentDialog({
     controller.current = operation;
     try {
       let instrumentId = instrument?.id;
-      if (file) {
+      if (selectedFile) {
         const saved = await repository.importInstrument(
           {
             ticker: normalizedTicker,
-            sourceId: file.id,
+            sourceId: file?.id,
+            file: browserFile,
             instrumentId,
             pointSize: normalizedPointSize,
           },
@@ -155,7 +163,9 @@ export function InstrumentDialog({
           <DialogDescription>
             {instrument
               ? 'Измените тикер или замените историю новым CSV.'
-              : 'Подключите CSV с диска, чтобы начать работу с графиком.'}
+              : cloud
+                ? 'Загрузите CSV в облако, чтобы начать работу с графиком.'
+                : 'Подключите CSV с диска, чтобы начать работу с графиком.'}
           </DialogDescription>
         </DialogHeader>
         <form
@@ -204,40 +214,69 @@ export function InstrumentDialog({
               className="file-picker"
               disabled={busy}
               aria-describedby="csv-format"
-              onClick={() => setPickerOpen(true)}
+              onClick={() =>
+                cloud ? uploadInput.current?.click() : setPickerOpen(true)
+              }
             >
               <FileText size={25} strokeWidth={1.3} aria-hidden="true" />
               <span className="file-picker-copy">
                 <strong>
-                  {file ? file.name : 'Выберите CSV с компьютера'}
+                  {selectedFile
+                    ? selectedFile.name
+                    : 'Выберите CSV с компьютера'}
                 </strong>
                 <span>
-                  {file
-                    ? `${readableFileSize(file.size)} · чтение с диска`
+                  {selectedFile
+                    ? `${readableFileSize(selectedFile.size)} · ${cloud ? 'загрузка в облако' : 'чтение с диска'}`
                     : 'Секундные свечи · время UTC'}
                 </span>
               </span>
             </button>
+            {cloud && (
+              <Input
+                ref={uploadInput}
+                type="file"
+                accept=".csv,text/csv"
+                hidden
+                disabled={busy}
+                aria-label="CSV с историей инструмента"
+                onChange={(event) => {
+                  const selected = event.target.files?.[0];
+                  if (!selected) return;
+                  try {
+                    validateCsvFile(selected);
+                    setBrowserFile(selected);
+                    setError(undefined);
+                  } catch (cause) {
+                    setBrowserFile(undefined);
+                    event.target.value = '';
+                    setError(
+                      cause instanceof Error ? cause.message : 'Выберите CSV.',
+                    );
+                  }
+                }}
+              />
+            )}
             <p id="csv-format" className="format-help">
               Обязательный порядок столбцов:
               <code>Time,Open,High,Low,Close,Volume</code>
             </p>
             {instrument && (
               <p className="replacement-note">
-                {file
+                {selectedFile
                   ? 'После успешной загрузки новая история заменит текущую.'
                   : `Текущий файл: ${instrument.fileName}`}
               </p>
             )}
           </div>
-          {busy && file && (
+          {busy && selectedFile && (
             <div className="import-progress" aria-live="polite">
               <div className="progress-caption">
                 <span>
                   <LoaderCircle size={14} className="animate-spin" />
                   {progress?.phase === 'saving'
-                    ? 'Сохраняем индекс свечей'
-                    : file
+                    ? 'Сохраняем свечи'
+                    : selectedFile
                       ? 'Обрабатываем CSV'
                       : 'Сохраняем тикер'}
                 </span>
@@ -264,7 +303,7 @@ export function InstrumentDialog({
               <Button
                 type="button"
                 variant="outline"
-                disabled={!file}
+                disabled={!selectedFile}
                 onClick={() => controller.current?.abort()}
               >
                 <X size={15} />
@@ -281,7 +320,9 @@ export function InstrumentDialog({
             )}
             <Button
               type="submit"
-              disabled={busy || !ticker.trim() || (!instrument && !file)}
+              disabled={
+                busy || !ticker.trim() || (!instrument && !selectedFile)
+              }
             >
               {busy ? (
                 <LoaderCircle size={15} className="animate-spin" />
@@ -295,12 +336,14 @@ export function InstrumentDialog({
           </DialogFooter>
         </form>
       </DialogContent>
-      <SourcePicker
-        open={pickerOpen}
-        repository={repository}
-        onOpenChange={setPickerOpen}
-        onSelect={selectFile}
-      />
+      {!cloud && (
+        <SourcePicker
+          open={pickerOpen}
+          repository={repository}
+          onOpenChange={setPickerOpen}
+          onSelect={selectFile}
+        />
+      )}
     </Dialog>
   );
 }
@@ -311,6 +354,8 @@ function verifySavedPointSize(
 ): void {
   if (instrument.pointSize !== expectedPointSize)
     throw new Error(
-      'Локальный сервис не подтвердил размер пункта. Остановите старый экземпляр через Ctrl+C, перезапустите проект и сохраните инструмент ещё раз.',
+      isCloudMode()
+        ? 'Сервис не подтвердил сохранение размера пункта.'
+        : 'Локальный сервис не подтвердил размер пункта. Остановите старый экземпляр через Ctrl+C, перезапустите проект и сохраните инструмент ещё раз.',
     );
 }

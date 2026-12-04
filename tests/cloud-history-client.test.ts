@@ -1,0 +1,216 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import type { BalanceHistoryEntry, ClosedTrade } from '../src/domain/trading';
+import { setRuntimeConfig } from '../src/infrastructure/cloud-api';
+import { tradingHistory } from '../src/infrastructure/trading-history';
+
+const originalFetch = globalThis.fetch;
+beforeEach(() => setRuntimeConfig({ mode: 'cloud' }));
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+  setRuntimeConfig({ mode: 'local' });
+});
+
+const trade: ClosedTrade = {
+  id: 'trade one',
+  sessionId: 'session',
+  ticket: 1,
+  instrumentId: 'gold',
+  ticker: 'XAU/USD',
+  side: 'buy',
+  kind: 'market',
+  volume: 0.01,
+  entryPrice: 4000,
+  exitPrice: 4001,
+  openedAt: 1,
+  closedAt: 2,
+  profit: 1,
+  closeReason: 'manual',
+};
+const balance: BalanceHistoryEntry = {
+  id: 'balance',
+  sessionId: 'session',
+  sequence: 1,
+  time: 2,
+  kind: 'trade',
+  change: 1,
+  balance: 1001,
+  tradeId: trade.id,
+};
+
+describe('cloud history transport', () => {
+  test('shares a paginated subscription and refreshes after a successful mutation', async () => {
+    let state = 1;
+    const requests: string[] = [];
+    globalThis.fetch = (async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      const path = String(input);
+      requests.push(`${init?.method ?? 'GET'} ${path}`);
+      if (init?.method === 'POST') {
+        state = 2;
+        return Response.json(null);
+      }
+      const cursor = new URL(path, 'http://localhost').searchParams.get(
+        'cursor',
+      );
+      return Response.json(
+        cursor
+          ? { items: [{ id: 'second', state }] }
+          : { items: [{ id: 'first', state }], nextCursor: '200' },
+      );
+    }) as unknown as typeof fetch;
+    let firstReady: () => void = () => {};
+    let changed: () => void = () => {};
+    const initial = new Promise<void>((resolve) => {
+      firstReady = resolve;
+    });
+    const updated = new Promise<void>((resolve) => {
+      changed = resolve;
+    });
+    const updates: unknown[][] = [];
+    const stop = tradingHistory.watchSessions(
+      (items) => {
+        updates.push(items);
+        if (updates.length === 1) firstReady();
+        else changed();
+      },
+      (cause) => {
+        throw cause;
+      },
+    );
+    const stopSecond = tradingHistory.watchSessions(
+      () => {},
+      (cause) => {
+        throw cause;
+      },
+    );
+    try {
+      await initial;
+      expect(requests).toHaveLength(2);
+      expect(updates[0]).toEqual([
+        { id: 'first', state: 1 },
+        { id: 'second', state: 1 },
+      ]);
+      await tradingHistory.deleteSession('session');
+      await updated;
+      expect(updates.at(-1)).toEqual([
+        { id: 'first', state: 2 },
+        { id: 'second', state: 2 },
+      ]);
+      expect(
+        requests.filter((request) => request.startsWith('GET')),
+      ).toHaveLength(4);
+    } finally {
+      stop();
+      stopSecond();
+    }
+  });
+
+  test('aborts a pending read when the last subscription leaves', async () => {
+    let captured: AbortSignal | null | undefined;
+    globalThis.fetch = ((_input: string | URL | Request, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        captured = init?.signal;
+        captured?.addEventListener('abort', () => reject(captured?.reason), {
+          once: true,
+        });
+      })) as unknown as typeof fetch;
+    const errors: unknown[] = [];
+    const stop = tradingHistory.watchTrades(
+      'session',
+      () => {},
+      (cause) => errors.push(cause),
+    );
+    stop();
+    await Promise.resolve();
+    expect(captured?.aborted).toBe(true);
+    expect(errors).toEqual([]);
+  });
+
+  test('uploads a binary attachment in bounded parts before confirming metadata', async () => {
+    const parts: { part: number; bytes: number; uploadId: string | null }[] =
+      [];
+    let confirmation:
+      | { action: string; args: [ClosedTrade, BalanceHistoryEntry] }
+      | undefined;
+    globalThis.fetch = (async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname.startsWith('/api/history/photos/')) {
+        const body = init?.body;
+        if (!(body instanceof Blob))
+          throw new Error('Expected a binary photo part.');
+        parts.push({
+          part: Number(url.searchParams.get('part')),
+          bytes: body.size,
+          uploadId: url.searchParams.get('uploadId'),
+        });
+      } else confirmation = JSON.parse(String(init?.body));
+      return Response.json(null);
+    }) as unknown as typeof fetch;
+    await tradingHistory.saveClosedTrade(
+      {
+        ...trade,
+        photo: {
+          name: 'chart.png',
+          blob: new Blob([new Uint8Array(1600000)], { type: 'image/png' }),
+        },
+      },
+      balance,
+    );
+    expect(parts.map((part) => part.part)).toEqual([0, 1, 2]);
+    expect(parts.every((part) => part.bytes <= 750 * 1024)).toBe(true);
+    expect(parts.reduce((sum, part) => sum + part.bytes, 0)).toBe(1600000);
+    expect(new Set(parts.map((part) => part.uploadId)).size).toBe(1);
+    expect(confirmation?.action).toBe('saveClosedTrade');
+    expect(confirmation?.args[0].photo).toEqual({
+      name: 'chart.png',
+      url: '/api/history/photos/trade%20one',
+    });
+    expect(confirmation?.args[1]).toEqual(balance);
+  });
+
+  test('does not confirm a trade when a photo part failed', async () => {
+    const requests: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const path = String(input);
+      requests.push(path);
+      return path.includes('part=1&')
+        ? Response.json({ message: 'Фото не сохранено.' }, { status: 503 })
+        : Response.json(null);
+    }) as unknown as typeof fetch;
+    await expect(
+      tradingHistory.saveClosedTrade(
+        {
+          ...trade,
+          photo: {
+            name: 'chart.png',
+            blob: new Blob([new Uint8Array(1600000)], { type: 'image/png' }),
+          },
+        },
+        balance,
+      ),
+    ).rejects.toThrow('Фото не сохранено.');
+    expect(requests).toHaveLength(2);
+    expect(
+      requests.every((path) => path.startsWith('/api/history/photos/')),
+    ).toBe(true);
+  });
+
+  test('loads a full checkpoint only by ID and treats a missing one as absent', async () => {
+    const paths: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      paths.push(String(input));
+      return Response.json(null);
+    }) as unknown as typeof fetch;
+    expect(
+      await tradingHistory.getSavedSimulation('one & two'),
+    ).toBeUndefined();
+    expect(paths).toEqual([
+      '/api/history?resource=checkpoint&id=one%20%26%20two',
+    ]);
+  });
+});

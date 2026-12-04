@@ -519,6 +519,84 @@ describe('simulation engine', () => {
     engine.destroy();
   });
 
+  test('cloud pages start one prefetch with half a page left and abort that request on destroy', async () => {
+    const frames = new Frames();
+    const next = deferred<HistoryPage>();
+    const requests: { after?: number; limit?: number; signal?: AbortSignal }[] =
+      [];
+    const repository: Pick<MarketRepository, 'loadSeconds' | 'replayPageSize'> =
+      {
+        replayPageSize: 5000,
+        async loadSeconds(_dataset, _from, _through, after, limit, signal) {
+          requests.push({ after, limit, signal });
+          return requests.length === 1
+            ? page(
+                Array.from({ length: 5000 }, (_, index) => candle(100 + index)),
+                true,
+              )
+            : next.promise;
+        },
+      };
+    const engine = new SimulationEngine(
+      'dataset',
+      { ...settings, endTime: 20000, speed: 1000 },
+      repository,
+      frames,
+    );
+    const batches: number[] = [];
+    engine.onCandles((candles) => batches.push(candles.length));
+    await engine.start();
+    for (let frame = 0; frame < 3; frame++) frames.advance(800);
+    expect(requests).toHaveLength(1);
+    frames.advance(99);
+    expect(batches.reduce((sum, size) => sum + size, 0)).toBe(2500);
+    expect(requests.map(({ after, limit }) => ({ after, limit }))).toEqual([
+      { after: undefined, limit: 5000 },
+      { after: 5099, limit: 5000 },
+    ]);
+    frames.advance(800);
+    frames.advance(800);
+    expect(requests).toHaveLength(2);
+    expect(batches.every((size) => size <= 800)).toBe(true);
+    const time = engine.getSnapshot().time;
+    engine.destroy();
+    expect(requests[1].signal?.aborted).toBe(true);
+    next.resolve(page([candle(5100)]));
+    await flush();
+    expect(engine.getSnapshot().time).toBe(time);
+  });
+
+  test('restores a cloud replay paused using its large page and the exclusive saved cursor', async () => {
+    const frames = new Frames();
+    const data = source(
+      Array.from({ length: 11000 }, (_, index) => candle(100 + index)),
+    );
+    const engine = SimulationEngine.restore(
+      'dataset',
+      { ...settings, endTime: 20000 },
+      { ...data.repository, replayPageSize: 5000 },
+      { time: 1500, speed: 1, delivered: true, budget: 0.25 },
+      frames,
+    );
+    const received: number[] = [];
+    engine.onCandles((candles) =>
+      received.push(...candles.map((bar) => bar.time)),
+    );
+    await engine.start();
+    expect(data.requests.map(({ after, limit }) => ({ after, limit }))).toEqual(
+      [{ after: 1500, limit: 5000 }],
+    );
+    expect(engine.getSnapshot()).toMatchObject({
+      time: 1500,
+      status: 'paused',
+    });
+    expect(received).toEqual([]);
+    engine.play();
+    frames.advance(750);
+    expect(received).toEqual([1501]);
+    engine.destroy();
+  });
+
   test('network buffering freezes the clock and resumes without a price burst', async () => {
     const frames = new Frames();
     const next = deferred<HistoryPage>();

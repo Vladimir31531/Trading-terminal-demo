@@ -1,6 +1,6 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import App from './App';
+import { ApplicationGate } from './components/ApplicationGate';
 import './styles.css';
 
 const root = document.getElementById('root');
@@ -8,6 +8,6 @@ if (!root) throw new Error('Не найден корневой элемент п
 
 createRoot(root).render(
   <StrictMode>
-    <App />
+    <ApplicationGate />
   </StrictMode>,
 );

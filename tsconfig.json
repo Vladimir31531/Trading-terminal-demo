@@ -14,5 +14,5 @@
     "types": ["@rsbuild/core/types", "bun"],
     "paths": { "@/*": ["./src/*"] }
   },
-  "include": ["src", "server", "tests", "rsbuild.config.ts"]
+  "include": ["src", "server", "api", "tests", "rsbuild.config.ts"]
 }

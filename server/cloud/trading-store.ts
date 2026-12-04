@@ -1,0 +1,1273 @@
+import type { SQL } from 'bun';
+import { TIMEFRAMES } from '../../src/domain/market';
+import type { SavedSimulation } from '../../src/domain/saved-simulation';
+import { validateSimulationSettings } from '../../src/domain/simulation';
+import {
+  normalizeTradeCharacteristic,
+  type TradeCharacteristic,
+  validateTradeCharacteristicSelections,
+} from '../../src/domain/trade-characteristics';
+import {
+  recalculateTradeDeletion,
+  removeClosedTradeFromSnapshot,
+} from '../../src/domain/trade-deletion';
+import type {
+  BalanceHistoryEntry,
+  ClosedTrade,
+  PendingTradeReview,
+  TradingSession,
+} from '../../src/domain/trading';
+import { HttpError } from '../http-error';
+
+const PHOTO_PART_BYTES = 750 * 1024;
+const JSON_BYTES = 3 * 1024 * 1024;
+const PAGE_SIZE = 200;
+type Document = Record<string, unknown>;
+type StoredTrade = Omit<ClosedTrade, 'photo'> & {
+  photo?: { name: string; url: string };
+};
+type Row<T> = { payload: T };
+type LegacyTable =
+  | 'sessions'
+  | 'trades'
+  | 'balanceHistory'
+  | 'suspendedSimulations'
+  | 'tradeCharacteristics'
+  | 'pendingTradeReviews';
+
+function check(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new HttpError(400, message);
+}
+
+function object(value: unknown): Document {
+  check(
+    value && typeof value === 'object' && !Array.isArray(value),
+    'Ожидается JSON-объект.',
+  );
+  return value as Document;
+}
+
+function id(value: unknown): string {
+  check(
+    typeof value === 'string' && value.trim() && value.length <= 200,
+    'Некорректный идентификатор.',
+  );
+  return value;
+}
+
+function finite(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function integer(value: unknown): value is number {
+  return finite(value) && Number.isSafeInteger(value) && value >= 0;
+}
+
+function sessionValue(value: unknown, legacy = false): TradingSession {
+  const data = object(value);
+  id(data.id);
+  id(data.instrumentId);
+  id(data.datasetId);
+  check(
+    typeof data.ticker === 'string' && data.ticker.trim(),
+    'Укажите тикер.',
+  );
+  check(
+    finite(data.startedAt) &&
+      integer(data.tradeCount) &&
+      finite(data.totalProfit),
+    'Некорректные данные торговой сессии.',
+  );
+  check(
+    data.endedAt === undefined || finite(data.endedAt),
+    'Некорректное время завершения.',
+  );
+  check(
+    data.initialBalance === undefined ||
+      (finite(data.initialBalance) && data.initialBalance > 0),
+    'Некорректный начальный баланс.',
+  );
+  check(
+    data.balance === undefined || finite(data.balance),
+    'Некорректный баланс.',
+  );
+  check(
+    data.simulationStartTime === undefined || finite(data.simulationStartTime),
+    'Некорректное время симуляции.',
+  );
+  check(
+    data.simulationEndTime === undefined || finite(data.simulationEndTime),
+    'Некорректное время симуляции.',
+  );
+  if (!legacy)
+    check(
+      data.initialBalance !== undefined &&
+        data.simulationStartTime !== undefined &&
+        data.tradeCount === 0 &&
+        data.totalProfit === 0 &&
+        data.endedAt === undefined,
+      'Укажите начальный баланс и время новой сессии.',
+    );
+  return data as unknown as TradingSession;
+}
+
+function tradeValue(value: unknown): StoredTrade {
+  const data = object(value);
+  id(data.id);
+  id(data.sessionId);
+  id(data.instrumentId);
+  check(
+    typeof data.ticker === 'string' && data.ticker.trim(),
+    'Укажите тикер.',
+  );
+  check(
+    integer(data.ticket) &&
+      data.ticket > 0 &&
+      (data.side === 'buy' || data.side === 'sell') &&
+      (data.kind === 'market' || data.kind === 'limit'),
+    'Некорректная сделка.',
+  );
+  check(
+    finite(data.volume) &&
+      data.volume > 0 &&
+      finite(data.entryPrice) &&
+      data.entryPrice > 0 &&
+      finite(data.exitPrice) &&
+      data.exitPrice > 0 &&
+      finite(data.openedAt) &&
+      finite(data.closedAt) &&
+      data.closedAt >= data.openedAt &&
+      finite(data.profit),
+    'Некорректные цены, объём или время сделки.',
+  );
+  check(
+    ['manual', 'stop-loss', 'take-profit', 'simulation-end'].includes(
+      String(data.closeReason),
+    ),
+    'Некорректная причина закрытия.',
+  );
+  if (data.orderId !== undefined) id(data.orderId);
+  if (data.characteristics !== undefined)
+    check(
+      Object.values(object(data.characteristics)).every(
+        (item) => typeof item === 'string',
+      ),
+      'Некорректные характеристики сделки.',
+    );
+  check(
+    data.hesitated === undefined || typeof data.hesitated === 'boolean',
+    'Некорректный ответ «Сомневался?».',
+  );
+  check(
+    data.comment === undefined || typeof data.comment === 'string',
+    'Некорректный комментарий.',
+  );
+  if (data.photo !== undefined) {
+    const photo = object(data.photo);
+    const photoUrl = `/api/history/photos/${encodeURIComponent(String(data.id))}`;
+    check(
+      typeof photo.name === 'string' &&
+        photo.name.length > 0 &&
+        photo.url === photoUrl &&
+        !('blob' in photo),
+      'Передайте фото отдельной загрузкой и укажите ссылку этой сделки.',
+    );
+    data.photo = {
+      name: photo.name,
+      url: photoUrl,
+    };
+  }
+  return data as unknown as StoredTrade;
+}
+
+function balanceValue(value: unknown): BalanceHistoryEntry {
+  const data = object(value);
+  id(data.id);
+  id(data.sessionId);
+  check(
+    integer(data.sequence) &&
+      finite(data.time) &&
+      finite(data.change) &&
+      finite(data.balance),
+    'Некорректная запись баланса.',
+  );
+  check(
+    data.kind === 'initial' || data.kind === 'trade',
+    'Некорректная операция баланса.',
+  );
+  if (data.tradeId !== undefined) id(data.tradeId);
+  check(
+    data.kind !== 'trade' ||
+      (typeof data.tradeId === 'string' && data.sequence > 0),
+    'Сделка не указана в записи баланса.',
+  );
+  return data as unknown as BalanceHistoryEntry;
+}
+
+function reviewValue(value: unknown, legacy = false): PendingTradeReview {
+  const data = object(value);
+  const trade = tradeValue(data.trade);
+  const balanceEntry = balanceValue(data.balanceEntry);
+  check(
+    balanceEntry.sessionId === trade.sessionId &&
+      balanceEntry.tradeId === trade.id &&
+      balanceEntry.kind === 'trade' &&
+      balanceEntry.change === trade.profit &&
+      balanceEntry.time === trade.closedAt,
+    'Запись баланса не соответствует закрытой сделке.',
+  );
+  check(
+    legacy || trade.photo === undefined,
+    'Фото прикрепляется при подтверждении сделки.',
+  );
+  return { trade, balanceEntry } as PendingTradeReview;
+}
+
+function characteristicValue(value: unknown): TradeCharacteristic {
+  const data = object(value);
+  id(data.id);
+  check(
+    typeof data.name === 'string' &&
+      Array.isArray(data.values) &&
+      data.values.every((item) => typeof item === 'string') &&
+      finite(data.createdAt),
+    'Некорректная характеристика.',
+  );
+  try {
+    return normalizeTradeCharacteristic(data as unknown as TradeCharacteristic);
+  } catch (cause) {
+    throw new HttpError(
+      400,
+      cause instanceof Error ? cause.message : 'Некорректная характеристика.',
+    );
+  }
+}
+
+function checkpointValue(value: unknown, legacy = false): SavedSimulation {
+  const data = object(value);
+  id(data.sessionId);
+  const instrument = object(data.instrument);
+  id(instrument.id);
+  id(instrument.datasetId);
+  const settings = object(data.settings);
+  const replay = object(data.replay);
+  const trading = object(data.trading);
+  const snapshot = object(trading.snapshot);
+  check(
+    integer(data.savedAt) &&
+      TIMEFRAMES.includes(data.timeframe as (typeof TIMEFRAMES)[number]) &&
+      typeof data.tradeVolume === 'string',
+    'Некорректное сохранение симуляции.',
+  );
+  check(
+    finite(instrument.firstTime) &&
+      finite(instrument.lastTime) &&
+      finite(instrument.pointSize) &&
+      instrument.pointSize > 0,
+    'Некорректный инструмент сохранения.',
+  );
+  try {
+    validateSimulationSettings(
+      settings as unknown as SavedSimulation['settings'],
+      instrument as unknown as SavedSimulation['instrument'],
+    );
+  } catch (cause) {
+    throw new HttpError(
+      400,
+      cause instanceof Error ? cause.message : 'Некорректный период симуляции.',
+    );
+  }
+  check(
+    finite(replay.time) &&
+      finite(replay.speed) &&
+      replay.speed > 0 &&
+      typeof replay.delivered === 'boolean' &&
+      finite(replay.budget) &&
+      replay.budget >= 0,
+    'Некорректное состояние воспроизведения.',
+  );
+  check(
+    snapshot.sessionId === data.sessionId &&
+      snapshot.currentTime === replay.time &&
+      finite(snapshot.balance) &&
+      snapshot.finished === false &&
+      Array.isArray(snapshot.orders) &&
+      Array.isArray(snapshot.markers),
+    'Некорректное состояние торговли.',
+  );
+  check(
+    integer(trading.nextTicket) &&
+      trading.nextTicket > 0 &&
+      integer(trading.balanceSequence) &&
+      finite(trading.pointValuePer001) &&
+      trading.pointValuePer001 > 0,
+    'Некорректные параметры торговли.',
+  );
+  check(
+    data.drawings === undefined || typeof data.drawings === 'string',
+    'Некорректные объекты графика.',
+  );
+  check(
+    snapshot.pendingTradeReviews === undefined ||
+      (Array.isArray(snapshot.pendingTradeReviews) &&
+        (legacy || snapshot.pendingTradeReviews.length === 0)),
+    'Сначала заполните характеристики закрытых сделок.',
+  );
+  if (legacy && Array.isArray(snapshot.pendingTradeReviews)) {
+    const pending = snapshot.pendingTradeReviews
+      .map((item) => reviewValue(item, true))
+      .sort(
+        (left, right) =>
+          left.balanceEntry.sequence - right.balanceEntry.sequence,
+      );
+    const ids = new Set<string>();
+    const sequences = new Set<number>();
+    for (const review of pending) {
+      check(
+        review.trade.sessionId === data.sessionId &&
+          review.trade.instrumentId === instrument.id &&
+          review.trade.closedAt <= (replay.time as number) &&
+          review.trade.ticket < (trading.nextTicket as number) &&
+          review.balanceEntry.sequence <= (trading.balanceSequence as number) &&
+          !ids.has(review.trade.id) &&
+          !sequences.has(review.balanceEntry.sequence),
+        'Ожидающая сделка не соответствует сохранению симуляции.',
+      );
+      ids.add(review.trade.id);
+      sequences.add(review.balanceEntry.sequence);
+    }
+    snapshot.pendingTradeReviews = pending;
+  }
+  check(
+    (replay.time as number) >= (settings.startTime as number) &&
+      (replay.time as number) <= (settings.endTime as number),
+    'Время сохранения выходит за период симуляции.',
+  );
+  check(
+    snapshot.currentPrice === undefined ||
+      (finite(snapshot.currentPrice) && snapshot.currentPrice > 0),
+    'Некорректная текущая цена.',
+  );
+  const orderIds = new Set<string>();
+  const tickets = new Set<number>();
+  for (const value of snapshot.orders) {
+    const order = object(value);
+    const orderId = id(order.id);
+    check(
+      !orderIds.has(orderId) &&
+        integer(order.ticket) &&
+        order.ticket > 0 &&
+        order.ticket < (trading.nextTicket as number) &&
+        !tickets.has(order.ticket),
+      'Некорректный номер или повторный ордер.',
+    );
+    orderIds.add(orderId);
+    tickets.add(order.ticket);
+    check(
+      order.instrumentId === instrument.id &&
+        typeof order.ticker === 'string' &&
+        ['buy', 'sell'].includes(String(order.side)) &&
+        ['market', 'limit'].includes(String(order.kind)) &&
+        ['pending', 'open'].includes(String(order.status)),
+      'Некорректный ордер сохранения.',
+    );
+    check(
+      finite(order.volume) &&
+        order.volume > 0 &&
+        finite(order.price) &&
+        order.price > 0 &&
+        finite(order.currentPrice) &&
+        order.currentPrice > 0 &&
+        finite(order.profit) &&
+        finite(order.placedAt),
+      'Некорректные цены или объём ордера.',
+    );
+    check(
+      order.openedAt === undefined || finite(order.openedAt),
+      'Некорректное время открытия ордера.',
+    );
+    for (const level of [order.stopLoss, order.takeProfit])
+      check(
+        level === undefined || (finite(level) && level > 0),
+        'Некорректная защита ордера.',
+      );
+  }
+  for (const value of snapshot.markers) {
+    const marker = object(value);
+    id(marker.id);
+    id(marker.orderId);
+    check(
+      ['open', 'close'].includes(String(marker.phase)) &&
+        ['buy', 'sell'].includes(String(marker.side)) &&
+        finite(marker.time) &&
+        finite(marker.price) &&
+        marker.price > 0,
+      'Некорректная отметка сделки.',
+    );
+  }
+  return data as unknown as SavedSimulation;
+}
+
+function json(value: unknown): Response {
+  return Response.json(value ?? null, {
+    headers: { 'Cache-Control': 'no-store' },
+  });
+}
+
+export class PostgresTradingStore {
+  constructor(
+    private readonly sql: SQL,
+    private readonly ownerId: string,
+  ) {
+    if (!ownerId) throw new HttpError(401, 'Требуется вход в приложение.');
+  }
+
+  private async lockedSession(
+    tx: SQL,
+    sessionId: string,
+  ): Promise<TradingSession> {
+    const rows = await tx<
+      Row<TradingSession>[]
+    >`SELECT payload FROM terminal_sessions WHERE owner_id = ${this.ownerId} AND id = ${sessionId} FOR UPDATE`;
+    if (!rows[0])
+      throw new HttpError(404, 'Торговая сессия больше не существует.');
+    return rows[0].payload;
+  }
+
+  async getSession(sessionId: string): Promise<TradingSession | undefined> {
+    const rows = await this.sql<
+      Row<TradingSession>[]
+    >`SELECT payload FROM terminal_sessions WHERE owner_id = ${this.ownerId} AND id = ${id(sessionId)}`;
+    return rows[0]?.payload;
+  }
+
+  async getSavedSimulation(
+    sessionId: string,
+  ): Promise<SavedSimulation | undefined> {
+    const rows = await this.sql<
+      Row<SavedSimulation>[]
+    >`SELECT payload FROM terminal_checkpoints WHERE owner_id = ${this.ownerId} AND session_id = ${id(sessionId)}`;
+    return rows[0]?.payload;
+  }
+
+  async list(
+    resource: string,
+    sessionId: string | undefined,
+    cursor: string | null,
+  ): Promise<{ items: unknown[]; nextCursor?: string }> {
+    check(
+      cursor === null || /^\d+$/.test(cursor),
+      'Некорректный курсор страницы.',
+    );
+    const offset = cursor === null ? 0 : Number(cursor);
+    check(
+      Number.isSafeInteger(offset) && offset >= 0,
+      'Некорректный курсор страницы.',
+    );
+    let rows: Row<unknown>[];
+    const limit = PAGE_SIZE;
+    switch (resource) {
+      case 'sessions':
+        rows = await this.sql<
+          Row<TradingSession>[]
+        >`SELECT payload FROM terminal_sessions WHERE owner_id = ${this.ownerId} ORDER BY started_at DESC, id LIMIT ${limit + 1} OFFSET ${offset}`;
+        break;
+      case 'reviews':
+        rows = await this.sql<
+          Row<PendingTradeReview>[]
+        >`SELECT payload FROM terminal_reviews WHERE owner_id = ${this.ownerId} ORDER BY session_id, sequence, id LIMIT ${limit + 1} OFFSET ${offset}`;
+        break;
+      case 'characteristics':
+        rows = await this.sql<
+          Row<TradeCharacteristic>[]
+        >`SELECT payload FROM terminal_characteristics WHERE owner_id = ${this.ownerId} ORDER BY created_at, id LIMIT ${limit + 1} OFFSET ${offset}`;
+        break;
+      case 'checkpoints':
+        rows = await this.sql<
+          Row<unknown>[]
+        >`SELECT jsonb_build_object('sessionId',session_id,'instrument',jsonb_build_object('id',payload->'instrument'->'id','ticker',payload->'instrument'->'ticker','datasetId',payload->'instrument'->'datasetId'),'replay',jsonb_build_object('time',payload->'replay'->'time'),'savedAt',saved_at) AS payload FROM terminal_checkpoints WHERE owner_id = ${this.ownerId} ORDER BY saved_at DESC, session_id LIMIT ${limit + 1} OFFSET ${offset}`;
+        break;
+      case 'trades':
+        rows = await this.sql<
+          Row<StoredTrade>[]
+        >`SELECT payload FROM terminal_trades WHERE owner_id = ${this.ownerId} AND session_id = ${id(sessionId)} ORDER BY opened_at, ticket, id LIMIT ${limit + 1} OFFSET ${offset}`;
+        break;
+      case 'balance':
+        rows = await this.sql<
+          Row<BalanceHistoryEntry>[]
+        >`SELECT payload FROM terminal_balances WHERE owner_id = ${this.ownerId} AND session_id = ${id(sessionId)} ORDER BY sequence, id LIMIT ${limit + 1} OFFSET ${offset}`;
+        break;
+      default:
+        throw new HttpError(400, 'Неизвестный раздел истории.');
+    }
+    const items: unknown[] = [];
+    let bytes = 0;
+    for (const row of rows.slice(0, limit)) {
+      const size = Buffer.byteLength(JSON.stringify(row.payload));
+      if (items.length && bytes + size > JSON_BYTES) break;
+      items.push(row.payload);
+      bytes += size;
+    }
+    return {
+      items,
+      ...(rows.length > items.length
+        ? { nextCursor: String(offset + items.length) }
+        : {}),
+    };
+  }
+
+  async startSession(value: TradingSession): Promise<void> {
+    const session = sessionValue(value);
+    session.balance = session.initialBalance;
+    await this.sql.begin(async (tx) => {
+      const inserted = await tx<
+        { id: string }[]
+      >`INSERT INTO terminal_sessions (owner_id, id, started_at, payload) VALUES (${this.ownerId}, ${session.id}, ${session.startedAt}, ${session}::jsonb) ON CONFLICT (owner_id, id) DO NOTHING RETURNING id`;
+      if (!inserted.length) return;
+      const entry: BalanceHistoryEntry = {
+        id: crypto.randomUUID(),
+        sessionId: session.id,
+        sequence: 0,
+        time: session.simulationStartTime as number,
+        kind: 'initial',
+        change: session.initialBalance as number,
+        balance: session.initialBalance as number,
+      };
+      await tx`INSERT INTO terminal_balances (owner_id,id,session_id,sequence,payload) VALUES (${this.ownerId},${entry.id},${session.id},0,${entry}::jsonb)`;
+    });
+  }
+
+  async finishSession(sessionId: string, endedAt: number): Promise<void> {
+    id(sessionId);
+    check(finite(endedAt), 'Некорректное время завершения.');
+    await this.sql.begin(async (tx) => {
+      const session = await this.lockedSession(tx, sessionId);
+      const updated = {
+        ...session,
+        endedAt: session.endedAt ?? Date.now(),
+        simulationEndTime: session.simulationEndTime ?? endedAt / 1000,
+      };
+      await tx`UPDATE terminal_sessions SET payload = ${updated}::jsonb WHERE owner_id = ${this.ownerId} AND id = ${sessionId}`;
+      await tx`DELETE FROM terminal_checkpoints WHERE owner_id = ${this.ownerId} AND session_id = ${sessionId}`;
+    });
+  }
+
+  async saveCharacteristic(value: TradeCharacteristic): Promise<void> {
+    const item = characteristicValue(value);
+    try {
+      await this.sql.begin(async (tx) => {
+        await tx`SELECT pg_advisory_xact_lock(hashtextextended(${this.ownerId},0))`;
+        await tx`INSERT INTO terminal_characteristics (owner_id,id,name,created_at,payload) VALUES (${this.ownerId},${item.id},${item.name},${item.createdAt},${item}::jsonb) ON CONFLICT (owner_id,id) DO UPDATE SET name=EXCLUDED.name, created_at=EXCLUDED.created_at, payload=EXCLUDED.payload`;
+      });
+    } catch (cause) {
+      if (
+        cause &&
+        typeof cause === 'object' &&
+        (('code' in cause && cause.code === '23505') ||
+          ('errno' in cause && cause.errno === '23505'))
+      )
+        throw new HttpError(
+          409,
+          'Характеристика с таким названием уже существует.',
+        );
+      throw cause;
+    }
+  }
+
+  async deleteCharacteristic(characteristicId: string): Promise<void> {
+    id(characteristicId);
+    await this.sql.begin(async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${this.ownerId},0))`;
+      await tx`DELETE FROM terminal_characteristics WHERE owner_id=${this.ownerId} AND id=${characteristicId}`;
+    });
+  }
+
+  async stageClosedTrade(value: PendingTradeReview): Promise<void> {
+    const review = reviewValue(value);
+    await this.sql.begin(async (tx) => {
+      const session = await this.lockedSession(tx, review.trade.sessionId);
+      check(
+        session.instrumentId === review.trade.instrumentId,
+        'Сделка не соответствует инструменту сессии.',
+      );
+      const exists = await tx<
+        { id: string }[]
+      >`SELECT id FROM terminal_trades WHERE owner_id=${this.ownerId} AND id=${review.trade.id} UNION ALL SELECT id FROM terminal_reviews WHERE owner_id=${this.ownerId} AND id=${review.trade.id}`;
+      if (exists.length) return;
+      if (session.endedAt !== undefined)
+        throw new HttpError(409, 'Торговая сессия уже завершена.');
+      const last = await tx<
+        { sequence: number | string }[]
+      >`SELECT sequence FROM terminal_balances WHERE owner_id=${this.ownerId} AND session_id=${session.id} ORDER BY sequence DESC LIMIT 1`;
+      if (last[0] && Number(last[0].sequence) >= review.balanceEntry.sequence)
+        throw new HttpError(
+          409,
+          'Состояние торговой сессии изменилось. Обновите страницу.',
+        );
+      const pending = await tx<
+        Row<PendingTradeReview>[]
+      >`SELECT payload FROM terminal_reviews WHERE owner_id=${this.ownerId} AND session_id=${session.id} ORDER BY sequence`;
+      if (
+        pending.some(
+          (item) =>
+            item.payload.balanceEntry.sequence >= review.balanceEntry.sequence,
+        )
+      )
+        throw new HttpError(
+          409,
+          'Состояние торговой сессии изменилось. Обновите страницу.',
+        );
+      if (session.balance !== undefined)
+        review.balanceEntry.balance =
+          pending.reduce(
+            (balance, item) => balance + item.payload.trade.profit,
+            session.balance,
+          ) + review.trade.profit;
+      await tx`INSERT INTO terminal_reviews (owner_id,id,session_id,sequence,payload) VALUES (${this.ownerId},${review.trade.id},${session.id},${review.balanceEntry.sequence},${review}::jsonb)`;
+    });
+  }
+
+  async saveClosedTrade(
+    value: ClosedTrade,
+    balance: BalanceHistoryEntry,
+  ): Promise<void> {
+    const submitted = tradeValue(value);
+    const submittedBalance = balanceValue(balance);
+    check(
+      submittedBalance.sessionId === submitted.sessionId &&
+        submittedBalance.tradeId === submitted.id,
+      'Запись баланса не соответствует закрытой сделке.',
+    );
+    await this.sql.begin(async (tx) => {
+      const session = await this.lockedSession(tx, submitted.sessionId);
+      const existing = await tx<
+        { id: string }[]
+      >`SELECT id FROM terminal_trades WHERE owner_id=${this.ownerId} AND id=${submitted.id}`;
+      if (existing.length) return;
+      const reviews = await tx<
+        Row<PendingTradeReview>[]
+      >`SELECT payload FROM terminal_reviews WHERE owner_id=${this.ownerId} AND session_id=${session.id} ORDER BY sequence LIMIT 1`;
+      const review = reviews[0]?.payload;
+      if (!review || review.trade.id !== submitted.id)
+        throw new HttpError(
+          409,
+          'Сделка удалена или сначала требуется сохранить предыдущую сделку.',
+        );
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${this.ownerId},0))`;
+      const definitions = await tx<
+        Row<TradeCharacteristic>[]
+      >`SELECT payload FROM terminal_characteristics WHERE owner_id=${this.ownerId} ORDER BY created_at`;
+      try {
+        validateTradeCharacteristicSelections(
+          definitions.map((item) => item.payload),
+          submitted.characteristics ?? {},
+        );
+      } catch (cause) {
+        throw new HttpError(
+          400,
+          cause instanceof Error
+            ? cause.message
+            : 'Проверьте характеристики сделки.',
+        );
+      }
+      let photo: StoredTrade['photo'];
+      if (submitted.photo) {
+        const photos = await tx<
+          { name: string }[]
+        >`SELECT name FROM terminal_photos WHERE owner_id=${this.ownerId} AND trade_id=${submitted.id} AND complete=true`;
+        if (!photos[0])
+          throw new HttpError(409, 'Дождитесь завершения загрузки фото.');
+        photo = {
+          name: photos[0].name,
+          url: `/api/history/photos/${encodeURIComponent(submitted.id)}`,
+        };
+      }
+      const trade: StoredTrade = {
+        ...review.trade,
+        characteristics: submitted.characteristics ?? {},
+        hesitated: submitted.hesitated,
+        comment: submitted.comment,
+        photo,
+      };
+      const entry = review.balanceEntry;
+      await tx`INSERT INTO terminal_trades (owner_id,id,session_id,opened_at,ticket,payload) VALUES (${this.ownerId},${trade.id},${session.id},${trade.openedAt},${trade.ticket},${trade}::jsonb)`;
+      await tx`INSERT INTO terminal_balances (owner_id,id,session_id,sequence,trade_id,payload) VALUES (${this.ownerId},${entry.id},${session.id},${entry.sequence},${trade.id},${entry}::jsonb)`;
+      const updated = {
+        ...session,
+        tradeCount: session.tradeCount + 1,
+        totalProfit: session.totalProfit + trade.profit,
+        balance: entry.balance,
+      };
+      await tx`UPDATE terminal_sessions SET payload=${updated}::jsonb WHERE owner_id=${this.ownerId} AND id=${session.id}`;
+      await tx`DELETE FROM terminal_reviews WHERE owner_id=${this.ownerId} AND id=${trade.id}`;
+      const checkpoints = await tx<
+        Row<SavedSimulation>[]
+      >`SELECT payload FROM terminal_checkpoints WHERE owner_id=${this.ownerId} AND session_id=${session.id}`;
+      const checkpoint = checkpoints[0]?.payload;
+      if (
+        checkpoint?.trading.snapshot.pendingTradeReviews?.some(
+          (item) => item.trade.id === trade.id,
+        )
+      ) {
+        checkpoint.trading.snapshot.pendingTradeReviews =
+          checkpoint.trading.snapshot.pendingTradeReviews.filter(
+            (item) => item.trade.id !== trade.id,
+          );
+        checkpoint.savedAt = Math.max(Date.now(), checkpoint.savedAt + 1);
+        await tx`UPDATE terminal_checkpoints SET saved_at=${checkpoint.savedAt},payload=${checkpoint}::jsonb WHERE owner_id=${this.ownerId} AND session_id=${session.id}`;
+      }
+      if (!photo)
+        await tx`DELETE FROM terminal_photos WHERE owner_id=${this.ownerId} AND trade_id=${trade.id}`;
+    });
+  }
+
+  async saveSimulation(value: SavedSimulation): Promise<void> {
+    const saved = checkpointValue(value);
+    await this.sql.begin(async (tx) => {
+      const session = await this.lockedSession(tx, saved.sessionId);
+      if (session.endedAt !== undefined)
+        throw new HttpError(
+          409,
+          'Завершённую сессию нельзя сохранить для продолжения.',
+        );
+      check(
+        session.instrumentId === saved.instrument.id &&
+          session.datasetId === saved.instrument.datasetId,
+        'Сохранение не соответствует торговой сессии.',
+      );
+      const reviews = await tx<
+        { id: string }[]
+      >`SELECT id FROM terminal_reviews WHERE owner_id=${this.ownerId} AND session_id=${session.id} LIMIT 1`;
+      if (reviews.length)
+        throw new HttpError(
+          409,
+          'Сначала заполните характеристики закрытых сделок.',
+        );
+      const balances = await tx<
+        Row<BalanceHistoryEntry>[]
+      >`SELECT payload FROM terminal_balances WHERE owner_id=${this.ownerId} AND session_id=${session.id} ORDER BY sequence DESC LIMIT 1`;
+      const last = balances[0]?.payload;
+      if (
+        (session.balance !== undefined &&
+          saved.trading.snapshot.balance !== session.balance) ||
+        (last &&
+          (last.sequence > saved.trading.balanceSequence ||
+            last.time > saved.replay.time))
+      )
+        throw new HttpError(
+          409,
+          'Баланс или время сессии изменились. Обновите сохранение.',
+        );
+      await tx`INSERT INTO terminal_checkpoints (owner_id,session_id,saved_at,payload) VALUES (${this.ownerId},${session.id},${saved.savedAt},${saved}::jsonb) ON CONFLICT (owner_id,session_id) DO UPDATE SET saved_at=EXCLUDED.saved_at, payload=EXCLUDED.payload`;
+    });
+  }
+
+  async claimSavedSimulation(
+    sessionId: string,
+    savedAt: number,
+  ): Promise<void> {
+    id(sessionId);
+    check(integer(savedAt), 'Некорректная версия сохранения.');
+    await this.sql.begin(async (tx) => {
+      const session = await this.lockedSession(tx, sessionId);
+      if (session.endedAt !== undefined)
+        throw new HttpError(409, 'Торговая сессия уже завершена.');
+      const claimed = await tx<
+        { session_id: string }[]
+      >`DELETE FROM terminal_checkpoints WHERE owner_id=${this.ownerId} AND session_id=${sessionId} AND saved_at=${savedAt} RETURNING session_id`;
+      if (!claimed.length)
+        throw new HttpError(
+          409,
+          'Симуляция уже продолжена или изменена на другом устройстве. Обновите список.',
+        );
+    });
+  }
+
+  async deleteClosedTrade(
+    sessionId: string,
+    tradeId: string,
+  ): Promise<ClosedTrade | undefined> {
+    id(sessionId);
+    id(tradeId);
+    return this.sql.begin(async (tx) => {
+      const session = await this.lockedSession(tx, sessionId);
+      const found = await tx<
+        Row<ClosedTrade>[]
+      >`SELECT payload FROM terminal_trades WHERE owner_id=${this.ownerId} AND session_id=${sessionId} AND id=${tradeId}`;
+      const removed = found[0]?.payload;
+      if (!removed) return;
+      const trades = await tx<
+        Row<ClosedTrade>[]
+      >`SELECT payload FROM terminal_trades WHERE owner_id=${this.ownerId} AND session_id=${sessionId} AND id<>${tradeId}`;
+      const entries = await tx<
+        Row<BalanceHistoryEntry>[]
+      >`SELECT payload FROM terminal_balances WHERE owner_id=${this.ownerId} AND session_id=${sessionId} ORDER BY sequence`;
+      const reviews = await tx<
+        Row<PendingTradeReview>[]
+      >`SELECT payload FROM terminal_reviews WHERE owner_id=${this.ownerId} AND session_id=${sessionId}`;
+      const checkpoints = await tx<
+        Row<SavedSimulation>[]
+      >`SELECT payload FROM terminal_checkpoints WHERE owner_id=${this.ownerId} AND session_id=${sessionId}`;
+      const updated = recalculateTradeDeletion(
+        session,
+        removed,
+        trades.map((row) => row.payload),
+        entries.map((row) => row.payload),
+      );
+      await tx`DELETE FROM terminal_trades WHERE owner_id=${this.ownerId} AND id=${tradeId}`;
+      await tx`DELETE FROM terminal_balances WHERE owner_id=${this.ownerId} AND trade_id=${tradeId}`;
+      await tx`DELETE FROM terminal_reviews WHERE owner_id=${this.ownerId} AND id=${tradeId}`;
+      await tx`DELETE FROM terminal_photos WHERE owner_id=${this.ownerId} AND trade_id=${tradeId}`;
+      const removedEntry = entries.find(
+        (row) => row.payload.tradeId === tradeId,
+      )?.payload;
+      if (removedEntry)
+        await tx`UPDATE terminal_balances SET payload=jsonb_set(payload,'{balance}',to_jsonb((payload->>'balance')::double precision-${removed.profit})) WHERE owner_id=${this.ownerId} AND session_id=${sessionId} AND sequence>${removedEntry.sequence}`;
+      await tx`UPDATE terminal_sessions SET payload=${updated.session}::jsonb WHERE owner_id=${this.ownerId} AND id=${sessionId}`;
+      if (reviews.length)
+        await tx`UPDATE terminal_reviews SET payload=jsonb_set(payload,'{balanceEntry,balance}',to_jsonb((payload->'balanceEntry'->>'balance')::double precision-${removed.profit})) WHERE owner_id=${this.ownerId} AND session_id=${sessionId}`;
+      if (checkpoints[0]) {
+        const saved = checkpoints[0].payload;
+        const checkpoint = {
+          ...saved,
+          trading: {
+            ...saved.trading,
+            snapshot: removeClosedTradeFromSnapshot(
+              saved.trading.snapshot,
+              removed,
+            ),
+          },
+          savedAt: Math.max(Date.now(), saved.savedAt + 1),
+        };
+        await tx`UPDATE terminal_checkpoints SET saved_at=${checkpoint.savedAt}, payload=${checkpoint}::jsonb WHERE owner_id=${this.ownerId} AND session_id=${sessionId}`;
+      }
+      return removed;
+    });
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    await this
+      .sql`DELETE FROM terminal_sessions WHERE owner_id=${this.ownerId} AND id=${id(sessionId)}`;
+  }
+
+  async uploadPhoto(request: Request, tradeId: string): Promise<void> {
+    id(tradeId);
+    const url = new URL(request.url);
+    const part = Number(url.searchParams.get('part'));
+    const parts = Number(url.searchParams.get('parts'));
+    const name = url.searchParams.get('name');
+    const mime = url.searchParams.get('type');
+    const uploadId = id(url.searchParams.get('uploadId'));
+    check(
+      url.searchParams.has('part') &&
+        integer(part) &&
+        integer(parts) &&
+        parts > 0 &&
+        parts <= 1000 &&
+        part < parts,
+      'Некорректная часть фото.',
+    );
+    check(
+      name &&
+        name.length <= 1024 &&
+        mime &&
+        /^image\/[a-z0-9.+-]+$/i.test(mime),
+      'Выберите изображение.',
+    );
+    const bytes = new Uint8Array(await request.arrayBuffer());
+    check(
+      bytes.byteLength > 0 && bytes.byteLength <= PHOTO_PART_BYTES,
+      'Часть фото слишком велика.',
+    );
+    await this.sql.begin(async (tx) => {
+      const target = await tx<
+        { session_id: string }[]
+      >`SELECT session_id FROM terminal_reviews WHERE owner_id=${this.ownerId} AND id=${tradeId} UNION ALL SELECT session_id FROM terminal_trades WHERE owner_id=${this.ownerId} AND id=${tradeId} LIMIT 1`;
+      if (!target[0]) throw new HttpError(404, 'Сделка больше не существует.');
+      await this.lockedSession(tx, target[0].session_id);
+      await tx`INSERT INTO terminal_photos (owner_id,trade_id,session_id,name,mime_type,upload_id,parts) VALUES (${this.ownerId},${tradeId},${target[0].session_id},${name},${mime},${uploadId},${parts}) ON CONFLICT (owner_id,trade_id) DO NOTHING`;
+      const photos = await tx<
+        {
+          name: string;
+          mime_type: string;
+          parts: number;
+          complete: boolean;
+          upload_id: string;
+        }[]
+      >`SELECT name,mime_type,parts,complete,upload_id FROM terminal_photos WHERE owner_id=${this.ownerId} AND trade_id=${tradeId} FOR UPDATE`;
+      let photo = photos[0];
+      if (photo && photo.upload_id !== uploadId) {
+        const pending = await tx<
+          { id: string }[]
+        >`SELECT id FROM terminal_reviews WHERE owner_id=${this.ownerId} AND id=${tradeId}`;
+        if (!pending.length && photo.complete) return; // A repeated migration preserves a confirmed photo.
+        if (part === 0) {
+          await tx`DELETE FROM terminal_photo_parts WHERE owner_id=${this.ownerId} AND trade_id=${tradeId}`;
+          await tx`UPDATE terminal_photos SET name=${name},mime_type=${mime},upload_id=${uploadId},parts=${parts},complete=false WHERE owner_id=${this.ownerId} AND trade_id=${tradeId}`;
+          photo = {
+            name,
+            mime_type: mime,
+            upload_id: uploadId,
+            parts,
+            complete: false,
+          };
+        }
+      }
+      if (
+        !photo ||
+        photo.upload_id !== uploadId ||
+        photo.name !== name ||
+        photo.mime_type !== mime ||
+        photo.parts !== parts
+      )
+        throw new HttpError(409, 'Для сделки уже загружается другое фото.');
+      if (photo.complete) return;
+      await tx`INSERT INTO terminal_photo_parts (owner_id,trade_id,part,bytes) VALUES (${this.ownerId},${tradeId},${part},${bytes}) ON CONFLICT (owner_id,trade_id,part) DO UPDATE SET bytes=EXCLUDED.bytes`;
+      await tx`UPDATE terminal_photos SET complete=(SELECT count(*)=${parts} FROM terminal_photo_parts WHERE owner_id=${this.ownerId} AND trade_id=${tradeId}) WHERE owner_id=${this.ownerId} AND trade_id=${tradeId}`;
+    });
+  }
+
+  async getPhoto(tradeId: string, signal: AbortSignal): Promise<Response> {
+    id(tradeId);
+    const photos = await this.sql<
+      { mime_type: string; parts: number }[]
+    >`SELECT mime_type,parts FROM terminal_photos WHERE owner_id=${this.ownerId} AND trade_id=${tradeId} AND complete=true`;
+    const photo = photos[0];
+    if (!photo) throw new HttpError(404, 'Фото не найдено.');
+    let part = 0;
+    const sql = this.sql;
+    const ownerId = this.ownerId;
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (signal.aborted) {
+            controller.error(signal.reason);
+            return;
+          }
+          if (part >= photo.parts) {
+            controller.close();
+            return;
+          }
+          try {
+            const rows = await sql<
+              { bytes: Uint8Array }[]
+            >`SELECT bytes FROM terminal_photo_parts WHERE owner_id=${ownerId} AND trade_id=${tradeId} AND part=${part++}`;
+            if (!rows[0]) throw new Error('Часть фото не найдена.');
+            // Bun may transfer a stream chunk; keep the driver's shared receive buffer intact.
+            controller.enqueue(Uint8Array.from(rows[0].bytes));
+          } catch (cause) {
+            controller.error(cause);
+          }
+        },
+      }),
+      {
+        headers: {
+          'Content-Type': photo.mime_type,
+          'Cache-Control': 'private, no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
+        },
+      },
+    );
+  }
+
+  async importLegacy(value: unknown): Promise<void> {
+    const batch = object(value);
+    const table = batch.table as LegacyTable;
+    check(
+      [
+        'sessions',
+        'trades',
+        'balanceHistory',
+        'suspendedSimulations',
+        'tradeCharacteristics',
+        'pendingTradeReviews',
+      ].includes(table),
+      'Неизвестная таблица переноса.',
+    );
+    check(
+      Array.isArray(batch.records) && batch.records.length <= PAGE_SIZE,
+      'Передавайте не более 200 записей за раз.',
+    );
+    const records = batch.records;
+    if (!records.length) return;
+    await this.sql.begin(async (tx) => {
+      const ownedSessions = async (sessionIds: string[]) => {
+        const ids = [...new Set(sessionIds)].sort();
+        const rows = await tx<
+          Row<TradingSession>[]
+        >`SELECT payload FROM terminal_sessions WHERE owner_id=${this.ownerId} AND id IN ${tx(ids)} ORDER BY id FOR UPDATE`;
+        check(
+          rows.length === ids.length,
+          'Сначала перенесите торговые сессии этих записей.',
+        );
+        return new Map(rows.map((row) => [row.payload.id, row.payload]));
+      };
+      switch (table) {
+        case 'sessions': {
+          const rows = records
+            .map((value) => sessionValue(value, true))
+            .map((row) => ({
+              owner_id: this.ownerId,
+              id: row.id,
+              started_at: row.startedAt,
+              payload: row,
+            }));
+          await tx`INSERT INTO terminal_sessions ${tx(rows, 'owner_id', 'id', 'started_at', 'payload')} ON CONFLICT (owner_id,id) DO NOTHING`;
+          break;
+        }
+        case 'trades': {
+          const values = records.map(tradeValue);
+          await ownedSessions(values.map((row) => row.sessionId));
+          const rows = values.map((row) => ({
+            owner_id: this.ownerId,
+            id: row.id,
+            session_id: row.sessionId,
+            opened_at: row.openedAt,
+            ticket: row.ticket,
+            payload: row,
+          }));
+          await tx`INSERT INTO terminal_trades ${tx(rows, 'owner_id', 'id', 'session_id', 'opened_at', 'ticket', 'payload')} ON CONFLICT (owner_id,id) DO NOTHING`;
+          break;
+        }
+        case 'balanceHistory': {
+          const values = records.map(balanceValue);
+          await ownedSessions(values.map((row) => row.sessionId));
+          const rows = values.map((row) => ({
+            owner_id: this.ownerId,
+            id: row.id,
+            session_id: row.sessionId,
+            sequence: row.sequence,
+            trade_id: row.tradeId ?? null,
+            payload: row,
+          }));
+          await tx`INSERT INTO terminal_balances ${tx(rows, 'owner_id', 'id', 'session_id', 'sequence', 'trade_id', 'payload')} ON CONFLICT DO NOTHING`;
+          break;
+        }
+        case 'tradeCharacteristics': {
+          await tx`SELECT pg_advisory_xact_lock(hashtextextended(${this.ownerId},0))`;
+          const rows = records.map(characteristicValue).map((row) => ({
+            owner_id: this.ownerId,
+            id: row.id,
+            name: row.name,
+            created_at: row.createdAt,
+            payload: row,
+          }));
+          try {
+            await tx`INSERT INTO terminal_characteristics ${tx(rows, 'owner_id', 'id', 'name', 'created_at', 'payload')} ON CONFLICT (owner_id,id) DO NOTHING`;
+          } catch (cause) {
+            if (
+              cause &&
+              typeof cause === 'object' &&
+              (('code' in cause && cause.code === '23505') ||
+                ('errno' in cause && cause.errno === '23505'))
+            )
+              throw new HttpError(
+                409,
+                'В облаке уже есть другая характеристика с таким названием. Переименуйте её перед переносом истории.',
+              );
+            throw cause;
+          }
+          break;
+        }
+        case 'pendingTradeReviews': {
+          const values = records.map((value) => reviewValue(value, true));
+          await ownedSessions(values.map((row) => row.trade.sessionId));
+          const existing = await tx<
+            { id: string }[]
+          >`SELECT id FROM terminal_trades WHERE owner_id=${this.ownerId} AND id IN ${tx(values.map((row) => row.trade.id))}`;
+          const confirmed = new Set(existing.map((row) => row.id));
+          const rows = values
+            .filter((row) => !confirmed.has(row.trade.id))
+            .map((row) => ({
+              owner_id: this.ownerId,
+              id: row.trade.id,
+              session_id: row.trade.sessionId,
+              sequence: row.balanceEntry.sequence,
+              payload: row,
+            }));
+          if (rows.length)
+            await tx`INSERT INTO terminal_reviews ${tx(rows, 'owner_id', 'id', 'session_id', 'sequence', 'payload')} ON CONFLICT DO NOTHING`;
+          break;
+        }
+        case 'suspendedSimulations': {
+          const values = records.map((value) => checkpointValue(value, true));
+          const sessions = await ownedSessions(
+            values.map((row) => row.sessionId),
+          );
+          const pendingIds = [
+            ...new Set(
+              values.flatMap(
+                (row) =>
+                  row.trading.snapshot.pendingTradeReviews?.map(
+                    (review) => review.trade.id,
+                  ) ?? [],
+              ),
+            ),
+          ];
+          if (pendingIds.length) {
+            const pending = await tx<
+              Row<PendingTradeReview>[]
+            >`SELECT payload FROM terminal_reviews WHERE owner_id=${this.ownerId} AND id IN ${tx(pendingIds)}`;
+            const existing = await tx<
+              { id: string }[]
+            >`SELECT id FROM terminal_trades WHERE owner_id=${this.ownerId} AND id IN ${tx(pendingIds)}`;
+            const reviews = new Map(
+              pending.map((row) => [row.payload.trade.id, row.payload]),
+            );
+            const confirmed = new Set(existing.map((row) => row.id));
+            for (const row of values) {
+              if (!row.trading.snapshot.pendingTradeReviews) continue;
+              row.trading.snapshot.pendingTradeReviews =
+                row.trading.snapshot.pendingTradeReviews
+                  .filter((review) => !confirmed.has(review.trade.id))
+                  .map((review) => {
+                    const stored = reviews.get(review.trade.id);
+                    check(
+                      stored?.trade.sessionId === row.sessionId,
+                      'Сначала перенесите ожидающие сделки сохранённой симуляции.',
+                    );
+                    return stored;
+                  });
+            }
+          }
+          const rows = values
+            .filter((row) => {
+              const session = sessions.get(row.sessionId);
+              check(
+                session?.instrumentId === row.instrument.id &&
+                  session?.datasetId === row.instrument.datasetId,
+                'Сохранение не соответствует сессии.',
+              );
+              const expectedBalance =
+                row.trading.snapshot.pendingTradeReviews?.reduce(
+                  (balance, review) => balance + review.trade.profit,
+                  session.balance ?? 0,
+                ) ?? session.balance;
+              check(
+                session.balance === undefined ||
+                  row.trading.snapshot.balance === expectedBalance,
+                'Баланс сохранения не соответствует перенесённой истории.',
+              );
+              return session.endedAt === undefined;
+            })
+            .map((row) => ({
+              owner_id: this.ownerId,
+              session_id: row.sessionId,
+              saved_at: row.savedAt,
+              payload: row,
+            }));
+          if (rows.length)
+            await tx`INSERT INTO terminal_checkpoints ${tx(rows, 'owner_id', 'session_id', 'saved_at', 'payload')} ON CONFLICT (owner_id,session_id) DO NOTHING`;
+          break;
+        }
+      }
+    });
+  }
+}
+
+export async function handleHistory(
+  request: Request,
+  sql: SQL,
+  ownerId: string,
+): Promise<Response> {
+  const store = new PostgresTradingStore(sql, ownerId);
+  const url = new URL(request.url);
+  const photoMatch = /^\/api\/history\/photos\/([^/]+)$/.exec(url.pathname);
+  if (photoMatch) {
+    let tradeId: string;
+    try {
+      tradeId = decodeURIComponent(photoMatch[1]);
+    } catch {
+      throw new HttpError(400, 'Некорректный адрес фото.');
+    }
+    if (request.method === 'GET')
+      return store.getPhoto(tradeId, request.signal);
+    if (request.method === 'POST') {
+      await store.uploadPhoto(request, tradeId);
+      return json(null);
+    }
+    throw new HttpError(405, 'Метод не поддерживается.');
+  }
+  if (url.pathname !== '/api/history')
+    throw new HttpError(404, 'Страница истории не найдена.');
+  if (request.method === 'GET') {
+    const resource = url.searchParams.get('resource') ?? 'sessions';
+    if (resource === 'session')
+      return json(
+        await store.getSession(
+          id(url.searchParams.get('id') ?? url.searchParams.get('sessionId')),
+        ),
+      );
+    if (resource === 'checkpoint')
+      return json(
+        await store.getSavedSimulation(
+          id(url.searchParams.get('id') ?? url.searchParams.get('sessionId')),
+        ),
+      );
+    return json(
+      await store.list(
+        resource,
+        url.searchParams.get('sessionId') ?? undefined,
+        url.searchParams.get('cursor'),
+      ),
+    );
+  }
+  if (request.method !== 'POST')
+    throw new HttpError(405, 'Метод не поддерживается.');
+  const raw = await request.text();
+  if (Buffer.byteLength(raw) > JSON_BYTES)
+    throw new HttpError(413, 'Передавайте данные истории небольшими порциями.');
+  let data: Document;
+  try {
+    data = object(JSON.parse(raw));
+  } catch (cause) {
+    if (cause instanceof HttpError) throw cause;
+    throw new HttpError(400, 'Ожидается корректный JSON.');
+  }
+  check(
+    typeof data.action === 'string' && Array.isArray(data.args),
+    'Укажите действие и аргументы.',
+  );
+  const args = data.args;
+  switch (data.action) {
+    case 'startSession':
+      await store.startSession(args[0] as TradingSession);
+      break;
+    case 'finishSession':
+      await store.finishSession(id(args[0]), args[1] as number);
+      break;
+    case 'saveCharacteristic':
+      await store.saveCharacteristic(args[0] as TradeCharacteristic);
+      break;
+    case 'deleteCharacteristic':
+      await store.deleteCharacteristic(id(args[0]));
+      break;
+    case 'stageClosedTrade':
+      await store.stageClosedTrade(args[0] as PendingTradeReview);
+      break;
+    case 'saveClosedTrade':
+      await store.saveClosedTrade(
+        args[0] as ClosedTrade,
+        args[1] as BalanceHistoryEntry,
+      );
+      break;
+    case 'saveSimulation':
+      await store.saveSimulation(args[0] as SavedSimulation);
+      break;
+    case 'claimSavedSimulation':
+      await store.claimSavedSimulation(id(args[0]), args[1] as number);
+      break;
+    case 'deleteClosedTrade':
+      return json(await store.deleteClosedTrade(id(args[0]), id(args[1])));
+    case 'deleteSession':
+      await store.deleteSession(id(args[0]));
+      break;
+    case 'importLegacy':
+      await store.importLegacy(args[0]);
+      break;
+    default:
+      throw new HttpError(400, 'Неизвестное действие истории.');
+  }
+  return json(null);
+}

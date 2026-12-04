@@ -8,8 +8,10 @@ import {
 } from '../domain/simulation';
 import type { MarketRepository } from './market-repository';
 
-const PAGE_SIZE = 800;
+const DEFAULT_PAGE_SIZE = 800;
+const MAX_FRAME_CANDLES = 800;
 const PREFETCH_REMAINING = 200;
+type ReplaySource = Pick<MarketRepository, 'loadSeconds' | 'replayPageSize'>;
 
 export interface SimulationScheduler {
   now(): number;
@@ -49,11 +51,13 @@ export class SimulationEngine {
   private lastFrame: number | undefined;
   private budget = 0;
   private settling = false;
+  private readonly pageSize: number;
+  private readonly prefetchRemaining: number;
 
   constructor(
     readonly datasetId: string,
     settings: SimulationSettings,
-    private readonly source: Pick<MarketRepository, 'loadSeconds'>,
+    private readonly source: ReplaySource,
     private readonly scheduler: SimulationScheduler = browserScheduler,
   ) {
     // Instrument bounds are checked by the session form; keep engine invariants too.
@@ -62,6 +66,17 @@ export class SimulationEngine {
       lastTime: settings.endTime,
     });
     this.settings = Object.freeze({ ...settings });
+    this.pageSize = source.replayPageSize ?? DEFAULT_PAGE_SIZE;
+    if (
+      !Number.isInteger(this.pageSize) ||
+      this.pageSize < 1 ||
+      this.pageSize > 5000
+    )
+      throw new Error('Размер порции симуляции должен быть от 1 до 5000.');
+    this.prefetchRemaining =
+      this.pageSize > DEFAULT_PAGE_SIZE
+        ? Math.floor(this.pageSize / 2)
+        : PREFETCH_REMAINING;
     this.snapshot = {
       status: 'loading',
       time: settings.startTime,
@@ -74,7 +89,7 @@ export class SimulationEngine {
   static restore(
     datasetId: string,
     settings: SimulationSettings,
-    source: Pick<MarketRepository, 'loadSeconds'>,
+    source: ReplaySource,
     checkpoint: SimulationCheckpoint,
     scheduler: SimulationScheduler = browserScheduler,
   ): SimulationEngine {
@@ -274,7 +289,7 @@ export class SimulationEngine {
     this.budget +=
       (Math.max(0, timestamp - this.lastFrame) / 1000) * this.snapshot.speed;
     this.lastFrame = timestamp;
-    const count = Math.min(Math.floor(this.budget), PAGE_SIZE);
+    const count = Math.min(Math.floor(this.budget), MAX_FRAME_CANDLES);
     if (!count) return;
     const candles: Candle[] = [];
     this.settling = true;
@@ -369,7 +384,7 @@ export class SimulationEngine {
       this.hasMore &&
       !this.fetching &&
       !this.nextPage &&
-      this.remaining() <= PREFETCH_REMAINING
+      this.remaining() <= this.prefetchRemaining
     )
       this.fetchPage();
   }
@@ -384,7 +399,7 @@ export class SimulationEngine {
         this.settings.startTime,
         this.settings.endTime,
         this.after,
-        PAGE_SIZE,
+        this.pageSize,
         this.controller.signal,
       )
       .then((page) => {

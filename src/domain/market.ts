@@ -43,7 +43,9 @@ export interface ImportProgress {
 
 export interface ImportInput {
   ticker: string;
-  sourceId: string;
+  sourceId?: string;
+  /** Browser File is streamed only while uploading to the cloud service. */
+  file?: File;
   instrumentId?: string;
   pointSize?: number;
 }

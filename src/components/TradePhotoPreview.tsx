@@ -24,11 +24,16 @@ export function TradePhotoPreview({
 
   useEffect(() => {
     if (!open) return;
+    setFailed(false);
+    if (photo.url) {
+      setUrl(photo.url);
+      return;
+    }
+    if (!photo.blob) return;
     const objectUrl = URL.createObjectURL(photo.blob);
     setUrl(objectUrl);
-    setFailed(false);
     return () => URL.revokeObjectURL(objectUrl);
-  }, [open, photo.blob]);
+  }, [open, photo.blob, photo.url]);
 
   return (
     <Dialog
