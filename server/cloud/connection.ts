@@ -6,7 +6,7 @@ import { awsCredentialsProvider } from '@vercel/functions/oidc';
 import { Pool, type PoolConfig } from 'pg';
 
 function required(name: string): string {
-  const value = process.env[name] ?? process.env[`DATABASE_${name}`];
+  const value = process.env[`DATABASE_${name}`] ?? process.env[name];
   if (!value) throw new Error(`Не настроена ${name}.`);
   return value;
 }
