@@ -1,7 +1,9 @@
 export default {
   async fetch(request: Request): Promise<Response> {
     try {
-      const { cloudFetch } = await import('../server/cloud/application');
+      const { cloudFetch } = await import(
+        '../server/cloud/runtime.generated.mjs'
+      );
       return await cloudFetch(request);
     } catch (cause) {
       const error = cause as { name?: string; message?: string } | null;

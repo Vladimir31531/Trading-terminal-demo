@@ -4,10 +4,12 @@
     "includes": [
       "src/**",
       "server/**",
+      "api/**",
       "tests/**",
       "*.json",
       "*.ts",
-      "!bun.lock"
+      "!bun.lock",
+      "!server/cloud/runtime.generated.mjs"
     ]
   },
   "formatter": { "enabled": true, "indentStyle": "space", "indentWidth": 2 },
