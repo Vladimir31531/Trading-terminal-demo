@@ -1,7 +1,9 @@
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { getMigrations } from 'better-auth/db/migration';
+import { Client } from 'pg';
 import { createAuth, ownerEmail } from './auth';
+import { postgresConfig } from './connection';
 import { getDatabase } from './database';
 
 export async function migrateDatabase(): Promise<void> {
@@ -41,6 +43,35 @@ export async function migrateDatabase(): Promise<void> {
 }
 
 if (import.meta.main) {
+  if (process.env.VERCEL) {
+    let stage = 'iam';
+    try {
+      const config = postgresConfig();
+      console.log('[DEBUG-db] start', {
+        hasOidc: Boolean(process.env.VERCEL_OIDC_TOKEN),
+      });
+      if (typeof config.password === 'function') await config.password();
+      console.log('[DEBUG-db] IAM token ready');
+      stage = 'pg';
+      const client = new Client({ ...config, connectionTimeoutMillis: 15_000 });
+      try {
+        await client.connect();
+        await client.query('SELECT 1');
+        console.log('[DEBUG-db] pg connection ready');
+      } finally {
+        await client.end();
+      }
+      console.log('[DEBUG-db] starting Bun.SQL migrations');
+    } catch (cause) {
+      const error = cause as { name?: string; code?: string };
+      console.error('[DEBUG-db] connection failed', {
+        stage,
+        name: error.name,
+        code: error.code,
+      });
+      process.exit(1);
+    }
+  }
   await migrateDatabase();
   console.log('Схема PostgreSQL и личный аккаунт готовы.');
   await getDatabase().close();
