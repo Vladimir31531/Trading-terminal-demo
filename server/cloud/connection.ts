@@ -41,6 +41,7 @@ export function postgresConfig(): PoolConfig {
     user,
     port,
     database: required('PGDATABASE'),
+    connectionTimeoutMillis: 60_000,
     password: () => signer.getAuthToken(),
     ssl: {
       rejectUnauthorized: true,
@@ -53,11 +54,12 @@ export function postgresConfig(): PoolConfig {
 }
 
 export function createPgPool(): Pool {
+  const config = postgresConfig();
   const pool = new Pool({
-    ...postgresConfig(),
+    ...config,
     max: 3,
     idleTimeoutMillis: 20_000,
-    connectionTimeoutMillis: 15_000,
+    connectionTimeoutMillis: config.connectionTimeoutMillis ?? 15_000,
   });
   if (process.env.VERCEL) attachDatabasePool(pool);
   return pool;

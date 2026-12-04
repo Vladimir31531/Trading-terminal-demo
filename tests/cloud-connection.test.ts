@@ -66,6 +66,7 @@ describe('PostgreSQL connection configuration', () => {
       port: Number(selected.PGPORT),
       user: selected.PGUSER,
       database: selected.PGDATABASE,
+      connectionTimeoutMillis: 60_000,
       ssl: { rejectUnauthorized: true },
     });
     expect(typeof config.password).toBe('function');
