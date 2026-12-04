@@ -18,6 +18,7 @@ export function isCloudMode(): boolean {
 export async function apiRequest(
   path: string,
   options: RequestInit = {},
+  allowedStatuses: readonly number[] = [],
 ): Promise<Response> {
   const signals = [options.signal, AbortSignal.timeout(60_000)].filter(
     (signal): signal is AbortSignal => signal != null,
@@ -28,7 +29,7 @@ export async function apiRequest(
     signal: AbortSignal.any(signals),
     headers: { ...options.headers, 'X-Terminal-Client': 'web' },
   });
-  if (!response.ok) {
+  if (!response.ok && !allowedStatuses.includes(response.status)) {
     const body = (await response.json().catch(() => null)) as {
       message?: string;
     } | null;

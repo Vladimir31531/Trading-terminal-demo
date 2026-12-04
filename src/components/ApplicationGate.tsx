@@ -7,6 +7,7 @@ import {
 } from '../infrastructure/cloud-api';
 import { initializeCloudPreferences } from '../infrastructure/cloud-preferences';
 import { saveLocalBackup } from '../infrastructure/market-repository';
+import { HistoryImportDialog } from './HistoryImportDialog';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
@@ -151,19 +152,16 @@ function DataTransferTools({ cloud }: { cloud: boolean }) {
   const fileInput = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string>();
-  async function transfer(file?: File) {
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [imported, setImported] = useState(false);
+  async function transfer() {
     setBusy(true);
     setStatus(undefined);
     try {
       const migration = await import('../infrastructure/legacy-migration');
-      if (file) {
-        await migration.importLegacy(file);
-        setStatus('Данные перенесены. Обновите страницу.');
-      } else {
-        const blob = await migration.exportLegacy();
-        const path = await saveLocalBackup(blob);
-        setStatus(`Копия сохранена: ${path}. Исходные данные сохранены.`);
-      }
+      const blob = await migration.exportLegacy();
+      const path = await saveLocalBackup(blob);
+      setStatus(`Копия сохранена: ${path}. Исходные данные сохранены.`);
     } catch (cause) {
       setStatus(
         cause instanceof Error ? cause.message : 'Не удалось перенести данные.',
@@ -179,7 +177,7 @@ function DataTransferTools({ cloud }: { cloud: boolean }) {
         <Button
           size="xs"
           variant="outline"
-          disabled={busy}
+          disabled={busy || importFile !== null}
           onClick={() => (cloud ? fileInput.current?.click() : void transfer())}
         >
           {busy ? (
@@ -197,6 +195,7 @@ function DataTransferTools({ cloud }: { cloud: boolean }) {
             variant="ghost"
             aria-label="Выйти"
             title="Выйти"
+            disabled={importFile !== null}
             onClick={() =>
               void fetch('/api/auth/sign-out', {
                 method: 'POST',
@@ -222,13 +221,39 @@ function DataTransferTools({ cloud }: { cloud: boolean }) {
         ref={fileInput}
         onChange={(event) => {
           const file = event.target.files?.[0];
-          if (file) void transfer(file);
+          event.target.value = '';
+          if (file) {
+            setStatus(undefined);
+            setImported(false);
+            setImportFile(file);
+          }
         }}
       />
+      {cloud && (
+        <HistoryImportDialog
+          file={importFile}
+          onClose={() => setImportFile(null)}
+          onImported={() => {
+            setImported(true);
+            setStatus(
+              'История импортирована. Продолжить сохранённую симуляцию можно в разделе «Торговые сессии».',
+            );
+          }}
+        />
+      )}
       {status && (
         <p role="status" className="break-words">
           {status}
         </p>
+      )}
+      {imported && (
+        <Button
+          size="xs"
+          variant="outline"
+          onClick={() => window.location.reload()}
+        >
+          Обновить страницу
+        </Button>
       )}
     </div>
   );

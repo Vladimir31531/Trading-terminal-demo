@@ -236,6 +236,51 @@ describe('cloud trading history request validation', () => {
     ).rejects.toMatchObject({ status: 413 });
   });
 
+  test('validates every legacy preflight table and its batch limit before SQL', async () => {
+    const store = new PostgresTradingStore(disconnected, 'owner');
+    const pending = review();
+    for (const batch of [
+      { table: 'unknown', records: [] },
+      { table: 'sessions', records: Array(201).fill(session) },
+      { table: 'sessions', records: [{ ...session, tradeCount: -1 }] },
+      { table: 'trades', records: [{ ...pending.trade, volume: 0 }] },
+      {
+        table: 'balanceHistory',
+        records: [{ ...pending.balanceEntry, sequence: -1 }],
+      },
+      {
+        table: 'tradeCharacteristics',
+        records: [{ id: 'setup', name: 'Setup', values: [], createdAt: 1 }],
+      },
+      {
+        table: 'pendingTradeReviews',
+        records: [
+          {
+            ...pending,
+            balanceEntry: { ...pending.balanceEntry, change: 999 },
+          },
+        ],
+      },
+      {
+        table: 'suspendedSimulations',
+        records: [{ ...checkpoint(), savedAt: -1 }],
+      },
+    ])
+      await expect(store.checkLegacy(batch)).rejects.toMatchObject({
+        status: 400,
+      });
+  });
+
+  test('returns an empty conflict report for an empty preflight request without SQL', async () => {
+    const response = await handleHistory(
+      post('checkLegacy', [{ table: 'sessions', records: [] }]),
+      disconnected,
+      'owner',
+    );
+    expect(response.ok).toBe(true);
+    expect(await response.json()).toEqual({ conflicts: [] });
+  });
+
   test('requires image metadata, bounded binary parts and upload identity', async () => {
     for (const query of [
       'part=0&parts=1&name=a.png&type=image/png',
@@ -323,6 +368,17 @@ integration('cloud trading history PostgreSQL transactions', () => {
     }
     return undefined;
   }
+  function expectConflict(
+    result: { conflicts: { table: string; id: string; reason: string }[] },
+    table: string,
+    id: string,
+  ): void {
+    const conflict = result.conflicts.find(
+      (item) => item.table === table && item.id === id,
+    );
+    expect(conflict).toBeDefined();
+    expect(conflict?.reason.trim().length).toBeGreaterThan(0);
+  }
   let sql: SQL;
   const owners: string[] = [];
   function client() {
@@ -345,6 +401,258 @@ integration('cloud trading history PostgreSQL transactions', () => {
       await sql`DELETE FROM terminal_characteristics WHERE owner_id=${owner}`;
     }
     await sql.close();
+  });
+
+  test('preflights all six tables before their parent sessions exist without importing anything', async () => {
+    const { store } = client();
+    const pending = review();
+    const saved = checkpoint(1005);
+    saved.trading.snapshot.pendingTradeReviews = [pending];
+    for (const batch of [
+      { table: 'sessions', records: [session] },
+      { table: 'trades', records: [pending.trade] },
+      { table: 'balanceHistory', records: [pending.balanceEntry] },
+      {
+        table: 'tradeCharacteristics',
+        records: [{ id: 'setup', name: 'Setup', values: ['A'], createdAt: 1 }],
+      },
+      { table: 'pendingTradeReviews', records: [pending] },
+      { table: 'suspendedSimulations', records: [saved] },
+    ])
+      expect(await store.checkLegacy(batch)).toEqual({ conflicts: [] });
+
+    expect(await store.getSession(session.id)).toBeUndefined();
+    expect(await store.getSavedSimulation(session.id)).toBeUndefined();
+    for (const resource of ['sessions', 'characteristics', 'reviews'])
+      expect((await store.list(resource, undefined, null)).items).toEqual([]);
+    for (const resource of ['trades', 'balance'])
+      expect((await store.list(resource, session.id, null)).items).toEqual([]);
+  });
+
+  test('rejects a changed session ID atomically while permitting an exact retry', async () => {
+    const { store } = client();
+    const original = structuredClone(session);
+    const retry = { table: 'sessions', records: [original] };
+    await store.importLegacy(retry);
+    expect(await store.checkLegacy(retry)).toEqual({ conflicts: [] });
+    await store.importLegacy(retry);
+    const batch = {
+      table: 'sessions',
+      records: [
+        { ...session, id: 'new-session' },
+        { ...session, datasetId: 'other-csv' },
+      ],
+    };
+    expectConflict(await store.checkLegacy(batch), 'sessions', session.id);
+    expect(await rejected(store.importLegacy(batch))).toMatchObject({
+      status: 409,
+    });
+    expect(await store.getSession(session.id)).toEqual(original);
+    expect(await store.getSession('new-session')).toBeUndefined();
+  });
+
+  test('serializes competing imports of the same session ID with different payloads', async () => {
+    const { store } = client();
+    const first = { ...session, datasetId: 'first-csv' };
+    const second = { ...session, datasetId: 'second-csv' };
+    const results = await Promise.allSettled([
+      store.importLegacy({ table: 'sessions', records: [first] }),
+      store.importLegacy({ table: 'sessions', records: [second] }),
+    ]);
+    expect(results.filter((item) => item.status === 'fulfilled')).toHaveLength(
+      1,
+    );
+    const failure = results.find((item) => item.status === 'rejected');
+    expect(failure).toMatchObject({ reason: { status: 409 } });
+    const winner = results[0].status === 'fulfilled' ? first : second;
+    expect(await store.getSession(session.id)).toEqual(winner);
+  });
+
+  test('preserves legacy extension fields and compares JSON object keys semantically', async () => {
+    const { store } = client();
+    await store.importLegacy({ table: 'sessions', records: [session] });
+    const pending = {
+      ...review(),
+      legacy: { version: 1, note: 'keep' },
+    };
+    pending.trade.photo = {
+      name: 'legacy.png',
+      url: '/api/history/photos/trade-1',
+      legacy: { width: 1, height: 2 },
+    } as unknown as ClosedTrade['photo'];
+    await store.importLegacy({
+      table: 'pendingTradeReviews',
+      records: [pending],
+    });
+    const retry = {
+      ...pending,
+      legacy: { note: 'keep', version: 1 },
+    };
+    expect(
+      await store.checkLegacy({
+        table: 'pendingTradeReviews',
+        records: [retry],
+      }),
+    ).toEqual({ conflicts: [] });
+    await store.importLegacy({
+      table: 'pendingTradeReviews',
+      records: [retry],
+    });
+    expect((await store.list('reviews', undefined, null)).items).toEqual([
+      pending,
+    ]);
+  });
+
+  test('rejects a changed trade ID without inserting other records from the same batch', async () => {
+    const { store } = client();
+    await store.importLegacy({ table: 'sessions', records: [session] });
+    const original = review().trade;
+    const retry = { table: 'trades', records: [original] };
+    await store.importLegacy(retry);
+    expect(await store.checkLegacy(retry)).toEqual({ conflicts: [] });
+    await store.importLegacy(retry);
+    const batch = {
+      table: 'trades',
+      records: [review(2).trade, { ...original, comment: 'Different history' }],
+    };
+    expectConflict(await store.checkLegacy(batch), 'trades', original.id);
+    expect(await rejected(store.importLegacy(batch))).toMatchObject({
+      status: 409,
+    });
+    expect((await store.list('trades', session.id, null)).items).toEqual([
+      original,
+    ]);
+  });
+
+  test('reports balance sequence and trade ID collisions instead of silently skipping them', async () => {
+    const { store } = client();
+    await store.importLegacy({ table: 'sessions', records: [session] });
+    const original = review().balanceEntry;
+    const retry = { table: 'balanceHistory', records: [original] };
+    await store.importLegacy(retry);
+    expect(await store.checkLegacy(retry)).toEqual({ conflicts: [] });
+    await store.importLegacy(retry);
+    for (const incoming of [
+      { ...original, id: 'same-sequence', tradeId: 'different-trade' },
+      { ...original, id: 'same-trade', sequence: 2 },
+    ]) {
+      const batch = { table: 'balanceHistory', records: [incoming] };
+      expectConflict(await store.checkLegacy(batch), batch.table, incoming.id);
+      expect(await rejected(store.importLegacy(batch))).toMatchObject({
+        status: 409,
+      });
+    }
+    expect((await store.list('balance', session.id, null)).items).toEqual([
+      original,
+    ]);
+  });
+
+  test('reports changed reviews and duplicate session sequences while preserving the pending execution', async () => {
+    const { store } = client();
+    await store.importLegacy({ table: 'sessions', records: [session] });
+    const original = review();
+    const retry = { table: 'pendingTradeReviews', records: [original] };
+    await store.importLegacy(retry);
+    expect(await store.checkLegacy(retry)).toEqual({ conflicts: [] });
+    await store.importLegacy(retry);
+    const second = review(2);
+    for (const incoming of [
+      { ...original, trade: { ...original.trade, comment: 'Changed review' } },
+      {
+        ...second,
+        balanceEntry: { ...second.balanceEntry, sequence: 1 },
+      },
+    ]) {
+      const batch = { table: 'pendingTradeReviews', records: [incoming] };
+      expectConflict(
+        await store.checkLegacy(batch),
+        batch.table,
+        incoming.trade.id,
+      );
+      expect(await rejected(store.importLegacy(batch))).toMatchObject({
+        status: 409,
+      });
+    }
+    expect((await store.list('reviews', undefined, null)).items).toEqual([
+      original,
+    ]);
+  });
+
+  test('does not restore a pending review for an already confirmed trade', async () => {
+    const { store } = client();
+    await store.startSession({ ...session });
+    const pending = review();
+    await store.stageClosedTrade(pending);
+    await store.saveClosedTrade(pending.trade, pending.balanceEntry);
+    const batch = { table: 'pendingTradeReviews', records: [pending] };
+    expectConflict(
+      await store.checkLegacy(batch),
+      batch.table,
+      pending.trade.id,
+    );
+    expect(await rejected(store.importLegacy(batch))).toMatchObject({
+      status: 409,
+    });
+    expect((await store.list('reviews', undefined, null)).items).toEqual([]);
+    expect((await store.list('trades', session.id, null)).items).toHaveLength(
+      1,
+    );
+    expect((await store.getSession(session.id))?.balance).toBe(1005);
+  });
+
+  test('reports saved simulation conflicts with finished sessions and different instrument bindings', async () => {
+    for (const mismatch of ['finished', 'instrument', 'dataset'] as const) {
+      const { store } = client();
+      const original =
+        mismatch === 'finished' ? { ...session, endedAt: 150000 } : session;
+      await store.importLegacy({ table: 'sessions', records: [original] });
+      const incoming = checkpoint();
+      if (mismatch === 'instrument') incoming.instrument.id = 'other-gold';
+      if (mismatch === 'dataset') incoming.instrument.datasetId = 'other-csv';
+      const batch = { table: 'suspendedSimulations', records: [incoming] };
+      expectConflict(await store.checkLegacy(batch), batch.table, session.id);
+      expect(await rejected(store.importLegacy(batch))).toMatchObject({
+        status: 409,
+      });
+      expect(await store.getSavedSimulation(session.id)).toBeUndefined();
+      expect(await store.getSession(session.id)).toEqual(original);
+    }
+  });
+
+  test('permits an identical saved simulation retry and rejects a different version', async () => {
+    const { store } = client();
+    await store.importLegacy({ table: 'sessions', records: [session] });
+    const original = checkpoint();
+    const retry = { table: 'suspendedSimulations', records: [original] };
+    await store.importLegacy(retry);
+    expect(await store.checkLegacy(retry)).toEqual({ conflicts: [] });
+    await store.importLegacy(retry);
+    const batch = {
+      table: 'suspendedSimulations',
+      records: [{ ...original, savedAt: 2, drawings: 'Different drawings' }],
+    };
+    expectConflict(await store.checkLegacy(batch), batch.table, session.id);
+    expect(await rejected(store.importLegacy(batch))).toMatchObject({
+      status: 409,
+    });
+    expect(await store.getSavedSimulation(session.id)).toEqual(original);
+  });
+
+  test('reports a saved simulation containing an already confirmed pending trade', async () => {
+    const { store } = client();
+    await store.startSession({ ...session });
+    const pending = review();
+    await store.stageClosedTrade(pending);
+    await store.saveClosedTrade(pending.trade, pending.balanceEntry);
+    const saved = checkpoint(1005);
+    saved.trading.snapshot.pendingTradeReviews = [pending];
+    const batch = { table: 'suspendedSimulations', records: [saved] };
+    expectConflict(await store.checkLegacy(batch), batch.table, session.id);
+    expect(await rejected(store.importLegacy(batch))).toMatchObject({
+      status: 409,
+    });
+    expect(await store.getSavedSimulation(session.id)).toBeUndefined();
+    expect((await store.list('reviews', undefined, null)).items).toEqual([]);
   });
 
   test('retries start/stage/confirm without duplicating balance and preserves staged execution', async () => {
@@ -677,28 +985,39 @@ integration('cloud trading history PostgreSQL transactions', () => {
       createdAt: 1,
     };
     await store.saveCharacteristic(current);
-    expect(
-      await rejected(
-        store.importLegacy({
-          table: 'tradeCharacteristics',
-          records: [
-            { id: 'other', name: 'Новая', values: ['A'], createdAt: 1 },
-            {
-              id: 'legacy-setup',
-              name: 'СТРАТЕГИЯ',
-              values: ['Архивное значение'],
-              createdAt: 2,
-            },
-          ],
-        }),
-      ),
-    ).toMatchObject({ status: 409 });
+    const nameConflict = {
+      table: 'tradeCharacteristics',
+      records: [
+        { id: 'other', name: 'Новая', values: ['A'], createdAt: 1 },
+        {
+          id: 'legacy-setup',
+          name: 'СТРАТЕГИЯ',
+          values: ['Архивное значение'],
+          createdAt: 2,
+        },
+      ],
+    };
+    expectConflict(
+      await store.checkLegacy(nameConflict),
+      nameConflict.table,
+      'legacy-setup',
+    );
+    expect(await rejected(store.importLegacy(nameConflict))).toMatchObject({
+      status: 409,
+    });
     expect(
       (await store.list('characteristics', undefined, null)).items,
     ).toEqual([current]);
-    await store.importLegacy({
+    const retry = { table: 'tradeCharacteristics', records: [current] };
+    expect(await store.checkLegacy(retry)).toEqual({ conflicts: [] });
+    await store.importLegacy(retry);
+    const changed = {
       table: 'tradeCharacteristics',
       records: [{ ...current, values: ['Старая версия'] }],
+    };
+    expectConflict(await store.checkLegacy(changed), changed.table, current.id);
+    expect(await rejected(store.importLegacy(changed))).toMatchObject({
+      status: 409,
     });
     expect(
       (await store.list('characteristics', undefined, null)).items,

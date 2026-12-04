@@ -35,6 +35,26 @@ type LegacyTable =
   | 'tradeCharacteristics'
   | 'pendingTradeReviews';
 
+type LegacyRecords = {
+  sessions: TradingSession;
+  trades: StoredTrade;
+  balanceHistory: BalanceHistoryEntry;
+  suspendedSimulations: SavedSimulation;
+  tradeCharacteristics: TradeCharacteristic;
+  pendingTradeReviews: PendingTradeReview;
+};
+type LegacyBatch = {
+  [Table in LegacyTable]: { table: Table; records: LegacyRecords[Table][] };
+}[LegacyTable];
+export interface LegacyConflict {
+  table: LegacyTable;
+  id: string;
+  reason: string;
+}
+export interface LegacyCheckResult {
+  conflicts: LegacyConflict[];
+}
+
 function check(condition: unknown, message: string): asserts condition {
   if (!condition) throw new HttpError(400, message);
 }
@@ -173,6 +193,7 @@ function tradeValue(value: unknown): StoredTrade {
       'Передайте фото отдельной загрузкой и укажите ссылку этой сделки.',
     );
     data.photo = {
+      ...photo,
       name: photo.name,
       url: photoUrl,
     };
@@ -220,7 +241,7 @@ function reviewValue(value: unknown, legacy = false): PendingTradeReview {
     legacy || trade.photo === undefined,
     'Фото прикрепляется при подтверждении сделки.',
   );
-  return { trade, balanceEntry } as PendingTradeReview;
+  return { ...data, trade, balanceEntry } as PendingTradeReview;
 }
 
 function characteristicValue(value: unknown): TradeCharacteristic {
@@ -406,6 +427,40 @@ function checkpointValue(value: unknown, legacy = false): SavedSimulation {
     );
   }
   return data as unknown as SavedSimulation;
+}
+
+function legacyBatch(value: unknown): LegacyBatch {
+  const batch = object(value);
+  check(
+    Array.isArray(batch.records) && batch.records.length <= PAGE_SIZE,
+    'Передавайте не более 200 записей за раз.',
+  );
+  const records = batch.records;
+  switch (batch.table) {
+    case 'sessions':
+      return {
+        table: batch.table,
+        records: records.map((row) => sessionValue(row, true)),
+      };
+    case 'trades':
+      return { table: batch.table, records: records.map(tradeValue) };
+    case 'balanceHistory':
+      return { table: batch.table, records: records.map(balanceValue) };
+    case 'tradeCharacteristics':
+      return { table: batch.table, records: records.map(characteristicValue) };
+    case 'pendingTradeReviews':
+      return {
+        table: batch.table,
+        records: records.map((row) => reviewValue(row, true)),
+      };
+    case 'suspendedSimulations':
+      return {
+        table: batch.table,
+        records: records.map((row) => checkpointValue(row, true)),
+      };
+    default:
+      throw new HttpError(400, 'Неизвестная таблица переноса.');
+  }
 }
 
 function json(value: unknown): Response {
@@ -971,27 +1026,168 @@ export class PostgresTradingStore {
     );
   }
 
+  async checkLegacy(value: unknown): Promise<LegacyCheckResult> {
+    return {
+      conflicts: await this.legacyConflicts(this.sql, legacyBatch(value)),
+    };
+  }
+
+  private async legacyConflicts(
+    sql: SQL,
+    batch: LegacyBatch,
+  ): Promise<LegacyConflict[]> {
+    if (!batch.records.length) return [];
+    const keys = batch.records.map((payload, position) => {
+      if (batch.table === 'pendingTradeReviews') {
+        const row = payload as PendingTradeReview;
+        return {
+          id: row.trade.id,
+          session_id: row.trade.sessionId,
+          sequence: row.balanceEntry.sequence,
+          payload,
+          position,
+        };
+      }
+      if (batch.table === 'suspendedSimulations') {
+        const row = payload as SavedSimulation;
+        return {
+          id: row.sessionId,
+          session_id: row.sessionId,
+          payload,
+          position,
+        };
+      }
+      const row = payload as TradingSession &
+        BalanceHistoryEntry &
+        TradeCharacteristic;
+      return {
+        id: row.id,
+        session_id: row.sessionId,
+        sequence: row.sequence,
+        trade_id: row.tradeId,
+        name: row.name,
+        payload,
+        position,
+      };
+    });
+    const tables: Record<LegacyTable, string> = {
+      sessions: 'terminal_sessions',
+      trades: 'terminal_trades',
+      balanceHistory: 'terminal_balances',
+      suspendedSimulations: 'terminal_checkpoints',
+      tradeCharacteristics: 'terminal_characteristics',
+      pendingTradeReviews: 'terminal_reviews',
+    };
+    let match = sql`existing.id = incoming.id`;
+    if (batch.table === 'balanceHistory')
+      match = sql`existing.id = incoming.id OR (existing.session_id = incoming.session_id AND existing.sequence = incoming.sequence) OR (incoming.trade_id IS NOT NULL AND existing.trade_id = incoming.trade_id)`;
+    else if (batch.table === 'pendingTradeReviews')
+      match = sql`existing.id = incoming.id OR (existing.session_id = incoming.session_id AND existing.sequence = incoming.sequence)`;
+    else if (batch.table === 'tradeCharacteristics')
+      match = sql`existing.id = incoming.id OR lower(existing.name) = lower(incoming.name)`;
+    else if (batch.table === 'suspendedSimulations')
+      match = sql`existing.session_id = incoming.session_id`;
+    // Each unique key matches at most one stored row. JSONB equality ignores object key order.
+    const different = await sql<{ id: string }[]>`
+      WITH incoming AS (
+        SELECT * FROM jsonb_to_recordset(${JSON.stringify(keys)}::text::jsonb)
+          AS row(id text, session_id text, sequence bigint, trade_id text, name text, payload jsonb, position integer)
+      )
+      SELECT incoming.id FROM incoming JOIN ${sql(tables[batch.table])} AS existing
+        ON existing.owner_id=${this.ownerId} AND (${match})
+        WHERE existing.payload <> incoming.payload
+      UNION
+      SELECT incoming.id FROM incoming JOIN incoming AS existing
+        ON incoming.position > existing.position AND (${match})
+        WHERE existing.payload <> incoming.payload`;
+    const conflicts: LegacyConflict[] = different.map(({ id }) => ({
+      table: batch.table,
+      id,
+      reason:
+        'В облаке или архиве уже есть другая запись с этим идентификатором или уникальным ключом.',
+    }));
+    if (batch.table === 'pendingTradeReviews') {
+      const confirmed = await sql<
+        { id: string }[]
+      >`SELECT id FROM terminal_trades WHERE owner_id=${this.ownerId} AND id IN ${sql(keys.map((row) => row.id))}`;
+      for (const { id } of confirmed)
+        conflicts.push({
+          table: batch.table,
+          id,
+          reason: 'Ожидающая сделка уже подтверждена в облаке.',
+        });
+    }
+    if (batch.table === 'suspendedSimulations') {
+      const sessions = await sql<
+        Row<TradingSession>[]
+      >`SELECT payload FROM terminal_sessions WHERE owner_id=${this.ownerId} AND id IN ${sql(keys.map((row) => row.id))}`;
+      const byId = new Map(
+        sessions.map(({ payload }) => [payload.id, payload]),
+      );
+      const reviews = batch.records.flatMap(
+        (row) => row.trading.snapshot.pendingTradeReviews ?? [],
+      );
+      const reviewConflicts = new Set<string>();
+      for (let offset = 0; offset < reviews.length; offset += PAGE_SIZE) {
+        const found = await this.legacyConflicts(sql, {
+          table: 'pendingTradeReviews',
+          records: reviews.slice(offset, offset + PAGE_SIZE),
+        });
+        for (const conflict of found) reviewConflicts.add(conflict.id);
+      }
+      for (const row of batch.records) {
+        const session = byId.get(row.sessionId);
+        if (session?.endedAt !== undefined)
+          conflicts.push({
+            table: batch.table,
+            id: row.sessionId,
+            reason: 'Торговая сессия уже завершена в облаке.',
+          });
+        if (
+          session &&
+          (session.instrumentId !== row.instrument.id ||
+            session.datasetId !== row.instrument.datasetId)
+        )
+          conflicts.push({
+            table: batch.table,
+            id: row.sessionId,
+            reason: 'Облачная сессия связана с другим инструментом или CSV.',
+          });
+        if (
+          row.trading.snapshot.pendingTradeReviews?.some((review) =>
+            reviewConflicts.has(review.trade.id),
+          )
+        )
+          conflicts.push({
+            table: batch.table,
+            id: row.sessionId,
+            reason:
+              'Ожидающие сделки сохранения уже изменены или подтверждены в облаке.',
+          });
+      }
+    }
+    return conflicts;
+  }
+
+  private async assertLegacyUnchanged(
+    sql: SQL,
+    batch: LegacyBatch,
+  ): Promise<void> {
+    const conflicts = await this.legacyConflicts(sql, batch);
+    if (conflicts.length)
+      throw new HttpError(
+        409,
+        `Перенос остановлен: ${conflicts[0].table}/${conflicts[0].id}. ${conflicts[0].reason}`,
+      );
+  }
+
   async importLegacy(value: unknown): Promise<void> {
-    const batch = object(value);
-    const table = batch.table as LegacyTable;
-    check(
-      [
-        'sessions',
-        'trades',
-        'balanceHistory',
-        'suspendedSimulations',
-        'tradeCharacteristics',
-        'pendingTradeReviews',
-      ].includes(table),
-      'Неизвестная таблица переноса.',
-    );
-    check(
-      Array.isArray(batch.records) && batch.records.length <= PAGE_SIZE,
-      'Передавайте не более 200 записей за раз.',
-    );
-    const records = batch.records;
-    if (!records.length) return;
+    const batch = legacyBatch(value);
+    if (!batch.records.length) return;
     await this.sql.begin(async (tx) => {
+      if (batch.table === 'tradeCharacteristics')
+        await tx`SELECT pg_advisory_xact_lock(hashtextextended(${this.ownerId},0))`;
+      await this.assertLegacyUnchanged(tx, batch);
       const ownedSessions = async (sessionIds: string[]) => {
         const ids = [...new Set(sessionIds)].sort();
         const rows = await tx<
@@ -1003,21 +1199,19 @@ export class PostgresTradingStore {
         );
         return new Map(rows.map((row) => [row.payload.id, row.payload]));
       };
-      switch (table) {
+      switch (batch.table) {
         case 'sessions': {
-          const rows = records
-            .map((value) => sessionValue(value, true))
-            .map((row) => ({
-              owner_id: this.ownerId,
-              id: row.id,
-              started_at: row.startedAt,
-              payload: row,
-            }));
+          const rows = batch.records.map((row) => ({
+            owner_id: this.ownerId,
+            id: row.id,
+            started_at: row.startedAt,
+            payload: row,
+          }));
           await tx`INSERT INTO terminal_sessions ${tx(rows, 'owner_id', 'id', 'started_at', 'payload')} ON CONFLICT (owner_id,id) DO NOTHING`;
           break;
         }
         case 'trades': {
-          const values = records.map(tradeValue);
+          const values = batch.records;
           await ownedSessions(values.map((row) => row.sessionId));
           const rows = values.map((row) => ({
             owner_id: this.ownerId,
@@ -1031,7 +1225,7 @@ export class PostgresTradingStore {
           break;
         }
         case 'balanceHistory': {
-          const values = records.map(balanceValue);
+          const values = batch.records;
           await ownedSessions(values.map((row) => row.sessionId));
           const rows = values.map((row) => ({
             owner_id: this.ownerId,
@@ -1045,8 +1239,7 @@ export class PostgresTradingStore {
           break;
         }
         case 'tradeCharacteristics': {
-          await tx`SELECT pg_advisory_xact_lock(hashtextextended(${this.ownerId},0))`;
-          const rows = records.map(characteristicValue).map((row) => ({
+          const rows = batch.records.map((row) => ({
             owner_id: this.ownerId,
             id: row.id,
             name: row.name,
@@ -1071,27 +1264,21 @@ export class PostgresTradingStore {
           break;
         }
         case 'pendingTradeReviews': {
-          const values = records.map((value) => reviewValue(value, true));
+          const values = batch.records;
           await ownedSessions(values.map((row) => row.trade.sessionId));
-          const existing = await tx<
-            { id: string }[]
-          >`SELECT id FROM terminal_trades WHERE owner_id=${this.ownerId} AND id IN ${tx(values.map((row) => row.trade.id))}`;
-          const confirmed = new Set(existing.map((row) => row.id));
-          const rows = values
-            .filter((row) => !confirmed.has(row.trade.id))
-            .map((row) => ({
-              owner_id: this.ownerId,
-              id: row.trade.id,
-              session_id: row.trade.sessionId,
-              sequence: row.balanceEntry.sequence,
-              payload: row,
-            }));
+          const rows = values.map((row) => ({
+            owner_id: this.ownerId,
+            id: row.trade.id,
+            session_id: row.trade.sessionId,
+            sequence: row.balanceEntry.sequence,
+            payload: row,
+          }));
           if (rows.length)
             await tx`INSERT INTO terminal_reviews ${tx(rows, 'owner_id', 'id', 'session_id', 'sequence', 'payload')} ON CONFLICT DO NOTHING`;
           break;
         }
         case 'suspendedSimulations': {
-          const values = records.map((value) => checkpointValue(value, true));
+          const values = batch.records;
           const sessions = await ownedSessions(
             values.map((row) => row.sessionId),
           );
@@ -1106,62 +1293,65 @@ export class PostgresTradingStore {
             ),
           ];
           if (pendingIds.length) {
-            const pending = await tx<
-              Row<PendingTradeReview>[]
-            >`SELECT payload FROM terminal_reviews WHERE owner_id=${this.ownerId} AND id IN ${tx(pendingIds)}`;
-            const existing = await tx<
-              { id: string }[]
-            >`SELECT id FROM terminal_trades WHERE owner_id=${this.ownerId} AND id IN ${tx(pendingIds)}`;
-            const reviews = new Map(
-              pending.map((row) => [row.payload.trade.id, row.payload]),
-            );
-            const confirmed = new Set(existing.map((row) => row.id));
+            const reviews = new Map<string, PendingTradeReview>();
+            for (
+              let offset = 0;
+              offset < pendingIds.length;
+              offset += PAGE_SIZE
+            ) {
+              const pending = await tx<
+                Row<PendingTradeReview>[]
+              >`SELECT payload FROM terminal_reviews WHERE owner_id=${this.ownerId} AND id IN ${tx(pendingIds.slice(offset, offset + PAGE_SIZE))}`;
+              for (const { payload } of pending)
+                reviews.set(payload.trade.id, payload);
+            }
             for (const row of values) {
-              if (!row.trading.snapshot.pendingTradeReviews) continue;
-              row.trading.snapshot.pendingTradeReviews =
-                row.trading.snapshot.pendingTradeReviews
-                  .filter((review) => !confirmed.has(review.trade.id))
-                  .map((review) => {
-                    const stored = reviews.get(review.trade.id);
-                    check(
-                      stored?.trade.sessionId === row.sessionId,
-                      'Сначала перенесите ожидающие сделки сохранённой симуляции.',
-                    );
-                    return stored;
-                  });
+              for (const review of row.trading.snapshot.pendingTradeReviews ??
+                [])
+                check(
+                  reviews.get(review.trade.id)?.trade.sessionId ===
+                    row.sessionId,
+                  'Сначала перенесите ожидающие сделки сохранённой симуляции.',
+                );
             }
           }
-          const rows = values
-            .filter((row) => {
-              const session = sessions.get(row.sessionId);
-              check(
-                session?.instrumentId === row.instrument.id &&
-                  session?.datasetId === row.instrument.datasetId,
-                'Сохранение не соответствует сессии.',
+          const rows = values.map((row) => {
+            const session = sessions.get(row.sessionId);
+            check(
+              session?.instrumentId === row.instrument.id &&
+                session?.datasetId === row.instrument.datasetId,
+              'Сохранение не соответствует сессии.',
+            );
+            const expectedBalance =
+              row.trading.snapshot.pendingTradeReviews?.reduce(
+                (balance, review) => balance + review.trade.profit,
+                session.balance ?? 0,
+              ) ?? session.balance;
+            check(
+              session.balance === undefined ||
+                row.trading.snapshot.balance === expectedBalance,
+              'Баланс сохранения не соответствует перенесённой истории.',
+            );
+            if (session.endedAt !== undefined)
+              throw new HttpError(
+                409,
+                'Торговая сессия уже завершена в облаке.',
               );
-              const expectedBalance =
-                row.trading.snapshot.pendingTradeReviews?.reduce(
-                  (balance, review) => balance + review.trade.profit,
-                  session.balance ?? 0,
-                ) ?? session.balance;
-              check(
-                session.balance === undefined ||
-                  row.trading.snapshot.balance === expectedBalance,
-                'Баланс сохранения не соответствует перенесённой истории.',
-              );
-              return session.endedAt === undefined;
-            })
-            .map((row) => ({
+            return {
               owner_id: this.ownerId,
               session_id: row.sessionId,
               saved_at: row.savedAt,
               payload: row,
-            }));
+            };
+          });
           if (rows.length)
             await tx`INSERT INTO terminal_checkpoints ${tx(rows, 'owner_id', 'session_id', 'saved_at', 'payload')} ON CONFLICT (owner_id,session_id) DO NOTHING`;
           break;
         }
       }
+      // A competing insert can win after preflight. Reject it instead of silently
+      // accepting ON CONFLICT DO NOTHING, rolling this whole batch back.
+      await this.assertLegacyUnchanged(tx, batch);
     });
   }
 }
@@ -1266,6 +1456,8 @@ export async function handleHistory(
     case 'importLegacy':
       await store.importLegacy(args[0]);
       break;
+    case 'checkLegacy':
+      return json(await store.checkLegacy(args[0]));
     default:
       throw new HttpError(400, 'Неизвестное действие истории.');
   }

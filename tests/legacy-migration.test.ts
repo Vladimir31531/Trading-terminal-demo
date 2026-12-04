@@ -53,9 +53,14 @@ describe('non-destructive legacy transfer', () => {
     ) => {
       const path = String(input);
       methods.push(init?.method ?? 'GET');
-      if (path === '/api/history')
-        batches.push(JSON.parse(String(init?.body)).args[0]);
-      else if (path.startsWith('/api/history/photos/')) {
+      if (path === '/api/history') {
+        const request = JSON.parse(String(init?.body));
+        if (request.action === 'checkLegacy')
+          return Response.json({ conflicts: [] });
+        batches.push(request.args[0]);
+      } else if (path.startsWith('/api/history/photos/')) {
+        if (!init?.method || init.method === 'GET')
+          return Response.json(null, { status: 404 });
         const body = init?.body;
         if (!(body instanceof Blob))
           throw new Error('Expected a binary photo part.');
@@ -107,5 +112,84 @@ describe('non-destructive legacy transfer', () => {
 
   test('does not open the old IndexedDB from the cloud origin', async () => {
     await expect(exportLegacy()).rejects.toThrow('в локальной версии');
+  });
+
+  test('stops before history writes when a later preflight batch conflicts', async () => {
+    const writes: string[] = [];
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+      const request = JSON.parse(String(init?.body));
+      writes.push(request.action);
+      return Response.json({
+        conflicts:
+          request.args[0].table === 'sessions'
+            ? [{ id: 'existing', reason: 'Сессия уже изменена' }]
+            : [],
+      });
+    }) as unknown as typeof fetch;
+    await expect(
+      importLegacy(
+        new File(
+          [
+            JSON.stringify({
+              version: 1,
+              tables: {
+                tradeCharacteristics: [{ id: 'definition' }],
+                sessions: [{ id: 'existing' }],
+                trades: [],
+                balanceHistory: [],
+                pendingTradeReviews: [],
+                suspendedSimulations: [],
+              },
+            }),
+          ],
+          'history.json',
+        ),
+      ),
+    ).rejects.toThrow('Сессия уже изменена');
+    expect(writes).toEqual(['checkLegacy', 'checkLegacy']);
+  });
+
+  test('checks photo bytes before writing history and skips identical existing photos', async () => {
+    const archive = {
+      version: 1,
+      tables: {
+        tradeCharacteristics: [],
+        sessions: [{ id: 'session' }],
+        trades: [{ id: 'trade' }],
+        balanceHistory: [],
+        pendingTradeReviews: [],
+        suspendedSimulations: [],
+      },
+      photos: [
+        {
+          tradeId: 'trade',
+          name: 'photo.png',
+          type: 'image/png',
+          base64: btoa('photo'),
+        },
+      ],
+    };
+    const file = new File([JSON.stringify(archive)], 'history.json');
+    let contents = 'different';
+    const writes: string[] = [];
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      if (String(input).startsWith('/api/history/photos/')) {
+        if (init?.method === 'POST')
+          throw new Error('Existing photo must not be uploaded again');
+        return new Response(contents, {
+          headers: { 'Content-Type': 'image/png' },
+        });
+      }
+      const request = JSON.parse(String(init?.body));
+      if (request.action === 'checkLegacy')
+        return Response.json({ conflicts: [] });
+      writes.push(request.action);
+      return Response.json(null);
+    }) as unknown as typeof fetch;
+    await expect(importLegacy(file)).rejects.toThrow('отличается от облачного');
+    expect(writes).toEqual([]);
+    contents = 'photo';
+    await importLegacy(file);
+    expect(writes).toEqual(['importLegacy', 'importLegacy']);
   });
 });
