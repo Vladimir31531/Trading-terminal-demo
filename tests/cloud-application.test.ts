@@ -38,6 +38,7 @@ describe.skipIf(!localDatabase)(
       );
       expect(await publicConfig.json()).toEqual({
         mode: 'cloud',
+        appOrigin: origin,
         authenticated: false,
       });
       const privateConfig = await cloudFetch(
@@ -74,6 +75,18 @@ describe.skipIf(!localDatabase)(
         }),
       );
       expect(noHeader.status).toBe(403);
+    });
+
+    test('provides the configured login origin on an alternate deployment address', async () => {
+      const alternateOrigin = 'https://project-u608p.vercel.app';
+      const response = await cloudFetch(
+        new Request(`${alternateOrigin}/api/config`),
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        mode: 'cloud',
+        appOrigin: origin,
+      });
     });
 
     test('merges preference updates as native JSON objects and preserves individual instruments', async () => {

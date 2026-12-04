@@ -1,5 +1,6 @@
 export interface RuntimeConfig {
   mode: 'local' | 'cloud';
+  appOrigin?: string;
   authenticated?: boolean;
   email?: string;
 }

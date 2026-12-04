@@ -39,6 +39,14 @@ export function ApplicationGate() {
       if (!['local', 'cloud'].includes(runtime.mode))
         throw new Error('Неизвестный режим приложения.');
       if (controller.signal.aborted) return;
+      if (
+        runtime.mode === 'cloud' &&
+        runtime.appOrigin &&
+        runtime.appOrigin !== window.location.origin
+      ) {
+        window.location.replace(runtime.appOrigin);
+        return;
+      }
       setRuntimeConfig(runtime);
       setConfig(runtime);
       if (runtime.mode === 'cloud' && runtime.authenticated)

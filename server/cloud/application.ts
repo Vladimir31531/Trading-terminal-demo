@@ -96,6 +96,7 @@ export async function cloudFetch(request: Request): Promise<Response> {
     if (path === '/api/config')
       return json({
         mode: 'cloud',
+        appOrigin: new URL(process.env.APP_URL as string).origin,
         authenticated: Boolean(session),
         email: session?.user.email,
       });
