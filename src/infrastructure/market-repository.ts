@@ -90,6 +90,22 @@ async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   return (await request(path, { signal })).json() as Promise<T>;
 }
 
+export async function saveLocalBackup(archive: Blob): Promise<string> {
+  const response = await request(
+    '/api/backups',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: archive,
+    },
+    false,
+  );
+  const result = (await response.json()) as { path?: unknown };
+  if (typeof result.path !== 'string' || !result.path)
+    throw new Error('Сервис не передал путь сохранённой копии.');
+  return result.path;
+}
+
 function jsonOptions(
   method: string,
   value: unknown,

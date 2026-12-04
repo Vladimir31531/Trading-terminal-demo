@@ -1,9 +1,20 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createApplication } from '../server/application';
 import type { ServiceConfig } from '../server/config';
+import {
+  MAX_LOCAL_BACKUP_BYTES,
+  saveLocalBackup,
+} from '../server/local-backup';
 import { probeExistingService } from '../server/main';
 import type {
   ImportEvent,
@@ -199,6 +210,198 @@ describe('local service boundaries', () => {
         })
       ).status,
     ).toBe(400);
+  });
+});
+
+describe('local legacy backups', () => {
+  const archive = new Blob(
+    [
+      JSON.stringify({
+        version: 1,
+        tables: { sessions: [{ id: 'legacy-session' }] },
+        photos: [{ base64: 'aGVsbG8=' }],
+        padding: 'x'.repeat(3 * 1024 * 1024),
+      }),
+    ],
+    { type: 'application/json' },
+  );
+  const upload = (
+    body: BodyInit = archive,
+    headers: Record<string, string> = {},
+  ) =>
+    call('/api/backups', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body,
+    });
+
+  test('completes native HTTP uploads with 201 and removes the partial file', async () => {
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      maxRequestBodySize: MAX_LOCAL_BACKUP_BYTES,
+      async fetch(request) {
+        try {
+          return Response.json(await saveLocalBackup(request, config.dataDir), {
+            status: 201,
+          });
+        } catch (cause) {
+          console.error(cause);
+          return new Response('Synthetic backup upload failed', {
+            status: 500,
+          });
+        }
+      },
+    });
+    try {
+      for (const payload of [
+        new Blob(['{}']),
+        archive.slice(0, 118936),
+        archive,
+      ]) {
+        const response = await fetch(server.url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+        });
+        expect(response.status).toBe(201);
+        const saved = (await response.json()) as {
+          path: string;
+          bytes: number;
+        };
+        expect(saved.bytes).toBe(payload.size);
+        expect(await readFile(saved.path, 'utf8')).toBe(await payload.text());
+      }
+      expect(
+        (await readdir(join(config.dataDir, 'backups'))).some((file) =>
+          file.endsWith('.partial'),
+        ),
+      ).toBe(false);
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test('serves authenticated backups and small JSON requests over native HTTP', async () => {
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      maxRequestBodySize: MAX_LOCAL_BACKUP_BYTES,
+      fetch: (request, instance) => application.fetch(request, instance),
+    });
+    try {
+      await application.close();
+      config = { ...config, port: server.port ?? 0 };
+      application = createApplication(config, identity);
+      const session = await fetch(new URL('/api/session', server.url));
+      const sessionBody = (await session.json()) as { token: string };
+      const headers = {
+        'X-Terminal-Token': sessionBody.token,
+        'Content-Type': 'application/json',
+        Origin: server.url.origin,
+      };
+      const payload = '{"version":1,"tables":{},"photos":[]}';
+      const response = await fetch(new URL('/api/backups', server.url), {
+        method: 'POST',
+        headers,
+        body: payload,
+      });
+      expect(response.status).toBe(201);
+      const saved = (await response.json()) as { path: string; bytes: number };
+      expect(await readFile(saved.path, 'utf8')).toBe(payload);
+      expect(await readdir(join(config.dataDir, 'backups'))).toEqual([
+        basename(saved.path),
+      ]);
+      const mutation = await fetch(
+        new URL('/api/instruments/missing', server.url),
+        {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify({ ticker: 'HTTP', pointSize: 0 }),
+        },
+      );
+      expect(mutation.status).toBe(400);
+      expect(await mutation.json()).toEqual({
+        message: 'Размер пункта должен быть больше нуля.',
+      });
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test('saves the complete archive above the old request limit and preserves earlier copies and source data', async () => {
+    const response = await upload();
+    expect(response.status).toBe(201);
+    const first = (await response.json()) as { path: string; bytes: number };
+    expect(dirname(first.path)).toBe(resolve(config.dataDir, 'backups'));
+    expect(basename(first.path)).toMatch(/^terminal-backup-.+\.json$/);
+    expect(first.bytes).toBe(archive.size);
+    expect(await readFile(first.path, 'utf8')).toBe(await archive.text());
+    const second = (await (await upload()).json()) as { path: string };
+    expect(second.path).not.toBe(first.path);
+    expect(await readFile(first.path, 'utf8')).toBe(await archive.text());
+    expect((await readdir(dirname(first.path))).sort()).toEqual(
+      [basename(first.path), basename(second.path)].sort(),
+    );
+    expect(await readFile(join(directory, 'sources/prices.csv'), 'utf8')).toBe(
+      CSV,
+    );
+  });
+
+  test('rejects unauthenticated and cross-origin backup writes before creating files', async () => {
+    expect((await upload(archive, { 'X-Terminal-Token': '' })).status).toBe(
+      401,
+    );
+    expect(
+      (await upload(archive, { Origin: 'https://example.com' })).status,
+    ).toBe(403);
+    expect(await Bun.file(join(config.dataDir, 'backups')).exists()).toBe(
+      false,
+    );
+  });
+
+  test('rejects unsupported, empty and oversized bodies while keeping JSON route limits', async () => {
+    expect(
+      (await upload('text', { 'Content-Type': 'text/plain' })).status,
+    ).toBe(415);
+    expect((await upload('')).status).toBe(400);
+    expect(
+      (
+        await upload('{}', {
+          'Content-Length': String(MAX_LOCAL_BACKUP_BYTES + 1),
+        })
+      ).status,
+    ).toBe(413);
+    expect(
+      (await call('/api/drawings/x', { method: 'PUT', body: archive })).status,
+    ).toBe(413);
+    expect(await readdir(join(config.dataDir, 'backups'))).toEqual([]);
+  });
+
+  test('removes partial files after a failed body stream', async () => {
+    let reads = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (reads++ === 0)
+          controller.enqueue(new TextEncoder().encode('{"version":1,'));
+        else controller.error(new Error('interrupted-upload'));
+      },
+    });
+    expect((await upload(stream)).status).toBe(500);
+    expect(await readdir(join(config.dataDir, 'backups'))).toEqual([]);
+  });
+
+  test('enforces the streamed archive limit even without Content-Length', async () => {
+    const chunk = new Uint8Array(1024 * 1024);
+    let remaining = MAX_LOCAL_BACKUP_BYTES / chunk.byteLength + 1;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (remaining-- > 0) controller.enqueue(chunk);
+        else controller.close();
+      },
+    });
+    expect((await upload(stream)).status).toBe(413);
+    expect(await readdir(join(config.dataDir, 'backups'))).toEqual([]);
   });
 });
 

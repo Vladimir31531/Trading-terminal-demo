@@ -17,6 +17,7 @@ import { withSimulationDrawings } from './application/simulation-market-reposito
 import { TradingEngine } from './application/trading-engine';
 import { ChartTimeZoneSelect } from './components/ChartTimeZoneSelect';
 import { DeleteInstrumentDialog } from './components/DeleteInstrumentDialog';
+import { HistoryExportButton } from './components/HistoryExportButton';
 import { InstrumentDialog } from './components/InstrumentDialog';
 import { MarketChart, type MarketChartHandle } from './components/MarketChart';
 import { SimulationControls } from './components/SimulationControls';
@@ -80,6 +81,7 @@ export default function App() {
     [],
   );
   const [sessionBusy, setSessionBusy] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
   const [sessionError, setSessionError] = useState<string>();
   const sessionOperation = useRef(false);
   const chart = useRef<MarketChartHandle>(null);
@@ -99,7 +101,10 @@ export default function App() {
   const activeSimulation =
     simulation?.datasetId === selected?.datasetId ? simulation : undefined;
   const activeTrading = activeSimulation ? trading : undefined;
-  const restoreSpeed = useSimulationShortcuts(activeSimulation, sessionBusy);
+  const restoreSpeed = useSimulationShortcuts(
+    activeSimulation,
+    sessionBusy || exportBusy,
+  );
   const savedForInstrument = savedSimulations.find(
     (saved) => saved.instrument.id === selectedId,
   );
@@ -211,14 +216,13 @@ export default function App() {
     setTrading(undefined);
   }
 
-  async function suspendSimulation() {
-    if (
-      !simulation ||
-      !trading ||
-      !simulationInstrument ||
-      sessionOperation.current
-    )
-      return;
+  async function suspendSimulation(): Promise<boolean> {
+    if (sessionOperation.current) return false;
+    if (!simulation) return true;
+    if (!trading || !simulationInstrument) {
+      setSessionError('Не удалось сохранить состояние текущей симуляции.');
+      return false;
+    }
     sessionOperation.current = true;
     setSessionBusy(true);
     setSessionError(undefined);
@@ -244,12 +248,14 @@ export default function App() {
       simulation.destroy();
       setSimulation(undefined);
       setTrading(undefined);
+      return true;
     } catch (cause) {
       setSessionError(
         cause instanceof Error
           ? cause.message
           : 'Не удалось сохранить симуляцию. Она остаётся на паузе.',
       );
+      return false;
     } finally {
       sessionOperation.current = false;
       setSessionBusy(false);
@@ -428,7 +434,11 @@ export default function App() {
 
   return (
     <div className="terminal-app">
-      <div className="workspace" inert={sessionBusy} aria-busy={sessionBusy}>
+      <div
+        className="workspace"
+        inert={sessionBusy || exportBusy}
+        aria-busy={sessionBusy || exportBusy}
+      >
         <aside className="sidebar" aria-label="Инструменты">
           <a
             className="brand sidebar-brand"
@@ -528,6 +538,11 @@ export default function App() {
             <History size={15} strokeWidth={1.5} />
             <span>Торговые сессии</span>
           </button>
+          <HistoryExportButton
+            prepareExport={suspendSimulation}
+            onBusyChange={setExportBusy}
+            disabled={loading || sessionBusy}
+          />
           <div className="sidebar-footer">
             <HardDrive size={15} strokeWidth={1.5} />
             <div>

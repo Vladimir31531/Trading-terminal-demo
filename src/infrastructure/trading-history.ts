@@ -50,6 +50,7 @@ class TradingDatabase extends Dexie {
 }
 
 const database = new TradingDatabase();
+export const tradingHistoryDatabase = database;
 
 export const tradingHistory = {
   watchCharacteristics(

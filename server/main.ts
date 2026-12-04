@@ -2,6 +2,7 @@ import { resolve } from 'node:path';
 import type { ServiceIdentity } from '../src/application/service-contract';
 import { createApplication, requestIsLocal } from './application';
 import { loadConfig } from './config';
+import { MAX_LOCAL_BACKUP_BYTES } from './local-backup';
 import { acquireServiceLock } from './service-lock';
 
 export async function probeExistingService(
@@ -58,7 +59,7 @@ async function launch() {
       hostname: '127.0.0.1',
       port: config.port,
       reusePort: false,
-      maxRequestBodySize: 2 * 1024 * 1024,
+      maxRequestBodySize: MAX_LOCAL_BACKUP_BYTES,
       fetch(request, instance) {
         if (!requestIsLocal(request, config.port))
           return new Response('Forbidden', { status: 403 });
