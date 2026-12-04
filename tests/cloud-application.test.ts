@@ -77,6 +77,13 @@ describe.skipIf(!localDatabase)(
     });
 
     test('merges preference updates as native JSON objects and preserves individual instruments', async () => {
+      const initial = await (
+        await cloudFetch(
+          new Request(`${origin}/api/preferences`, {
+            headers: { Cookie: cookie },
+          }),
+        )
+      ).json();
       for (const change of [
         { pointValues: { gold: '2.75' } },
         { timeZone: 'UTC', pointValues: { eur: '0.1' } },
@@ -101,8 +108,9 @@ describe.skipIf(!localDatabase)(
         }),
       );
       expect(await response.json()).toEqual({
+        ...initial,
         timeZone: 'UTC',
-        pointValues: { gold: '2.75', eur: '0.1' },
+        pointValues: { ...initial.pointValues, gold: '2.75', eur: '0.1' },
       });
     });
 

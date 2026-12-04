@@ -6,6 +6,7 @@ import {
   setRuntimeConfig,
 } from '../infrastructure/cloud-api';
 import { initializeCloudPreferences } from '../infrastructure/cloud-preferences';
+import { saveLocalBackup } from '../infrastructure/market-repository';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
@@ -152,13 +153,8 @@ function DataTransferTools({ cloud }: { cloud: boolean }) {
         setStatus('Данные перенесены. Обновите страницу.');
       } else {
         const blob = await migration.exportLegacy();
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = 'terminal-backup.json';
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-        setStatus('Копия истории скачана. Исходные данные сохранены.');
+        const path = await saveLocalBackup(blob);
+        setStatus(`Копия сохранена: ${path}. Исходные данные сохранены.`);
       }
     } catch (cause) {
       setStatus(
@@ -221,7 +217,11 @@ function DataTransferTools({ cloud }: { cloud: boolean }) {
           if (file) void transfer(file);
         }}
       />
-      {status && <p role="status">{status}</p>}
+      {status && (
+        <p role="status" className="break-words">
+          {status}
+        </p>
+      )}
     </div>
   );
 }

@@ -7,6 +7,7 @@ import type { ServiceConfig } from './config';
 import { LocalMarketStore, MarketDataError } from './data/market-store';
 import { HttpError } from './http-error';
 import { ImportCoordinator } from './import-coordinator';
+import { saveLocalBackup } from './local-backup';
 import { isWithinDirectory, SourceCatalog } from './source-catalog';
 
 export function requestIsLocal(request: Request, port: number): boolean {
@@ -31,10 +32,38 @@ function json(value: unknown, status = 200): Response {
 
 async function body(request: Request): Promise<Record<string, unknown>> {
   let value: unknown;
+  const maximumBytes = 2 * 1024 * 1024;
+  if (Number(request.headers.get('content-length')) > maximumBytes)
+    throw new HttpError(413, 'JSON-запрос превышает 2 МиБ.');
+  const reader = request.body?.getReader();
+  let complete = false;
   try {
-    value = await request.json();
-  } catch {
+    let bytes = 0;
+    let source = '';
+    const decoder = new TextDecoder();
+    while (reader) {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        complete = true;
+        break;
+      }
+      bytes += chunk.value.byteLength;
+      if (bytes > maximumBytes)
+        throw new HttpError(413, 'JSON-запрос превышает 2 МиБ.');
+      source += decoder.decode(chunk.value, { stream: true });
+    }
+    value = JSON.parse(source + decoder.decode());
+  } catch (cause) {
+    if (cause instanceof HttpError) throw cause;
     throw new HttpError(400, 'Ожидается корректный JSON.');
+  } finally {
+    try {
+      if (!complete) await reader?.cancel();
+    } catch {
+      // Preserve the body error if cancellation of a failed request also rejects.
+    }
+    // The consumed Request body is never reused; Bun 1.3's buffered HTTP
+    // reader throws inside releaseLock().
   }
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw new HttpError(400, 'Ожидается JSON-объект.');
@@ -145,6 +174,10 @@ export function createApplication(
           return json({ token });
         if (request.headers.get('X-Terminal-Token') !== token)
           throw new HttpError(401, 'Сервис перезапущен. Повторите действие.');
+        if (request.method === 'POST' && path === '/api/backups') {
+          server?.timeout(request, 0);
+          return json(await saveLocalBackup(request, config.dataDir), 201);
+        }
         if (request.method === 'GET' && path === '/api/files')
           return json(
             await sources.list(
