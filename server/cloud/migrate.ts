@@ -1,9 +1,7 @@
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { getMigrations } from 'better-auth/db/migration';
-import { Client } from 'pg';
 import { createAuth, ownerEmail } from './auth';
-import { postgresConfig } from './connection';
 import { getDatabase } from './database';
 
 export async function migrateDatabase(): Promise<void> {
@@ -43,50 +41,8 @@ export async function migrateDatabase(): Promise<void> {
 }
 
 if (import.meta.main) {
-  if (process.env.VERCEL) {
-    let stage = 'iam';
-    const started = Date.now();
-    try {
-      const config = postgresConfig();
-      console.log('[DEBUG-db] start', {
-        hasOidc: Boolean(process.env.VERCEL_OIDC_TOKEN),
-        mode: config.connectionString ? 'url' : 'iam',
-        host: config.host,
-      });
-      if (typeof config.password === 'function') await config.password();
-      console.log('[DEBUG-db] IAM token ready');
-      stage = 'pg';
-      const client = new Client({ ...config, connectionTimeoutMillis: 60_000 });
-      try {
-        await client.connect();
-        await client.query('SELECT 1');
-        console.log('[DEBUG-db] pg connection ready', {
-          elapsed: Date.now() - started,
-        });
-      } finally {
-        await client.end();
-      }
-      console.log('[DEBUG-db] starting Bun.SQL migrations');
-    } catch (cause) {
-      const error = cause as { name?: string; code?: string; message?: string };
-      console.error('[DEBUG-db] connection failed', {
-        stage,
-        name: error.name,
-        code: error.code,
-        elapsed: Date.now() - started,
-        message: error.message
-          ?.replace(/https?:\/\/\S+/g, '<url>')
-          .replace(
-            /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,
-            '<token>',
-          )
-          .slice(0, 240),
-      });
-      process.exit(1);
-    }
-  }
   await migrateDatabase();
+  await getDatabase().close({ timeout: 0 });
   console.log('Схема PostgreSQL и личный аккаунт готовы.');
-  await getDatabase().close();
   process.exit(0);
 }
