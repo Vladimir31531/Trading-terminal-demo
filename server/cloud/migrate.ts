@@ -42,7 +42,7 @@ export async function migrateDatabase(): Promise<void> {
 
 if (import.meta.main) {
   await migrateDatabase();
-  await getDatabase().close({ timeout: 0 });
   console.log('Схема PostgreSQL и личный аккаунт готовы.');
+  // All writes are committed; ending the CLI also closes its idle TLS sockets.
   process.exit(0);
 }
