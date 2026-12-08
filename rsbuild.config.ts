@@ -12,6 +12,7 @@ export default defineConfig({
     printUrls: false,
   },
   dev: {
+    lazyCompilation: false,
     client: {
       host: '127.0.0.1',
       port: Number(process.env.TERMINAL_DEV_PORT ?? 3001),

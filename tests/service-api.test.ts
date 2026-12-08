@@ -82,6 +82,81 @@ afterEach(async () => {
 });
 
 describe('development proxy', () => {
+  test('forwards Rspack lazy compilation POST requests with their body', async () => {
+    const payload =
+      'src/infrastructure/legacy-export.ts\nsrc/infrastructure/trading-database.ts';
+    let forwardedRequest:
+      | {
+          path: string;
+          method: string;
+          contentType: string | null;
+          body: string;
+        }
+      | undefined;
+    const upstream = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(request) {
+        forwardedRequest = {
+          path: new URL(request.url).pathname + new URL(request.url).search,
+          method: request.method,
+          contentType: request.headers.get('Content-Type'),
+          body: await request.text(),
+        };
+        return new Response(null, { status: 204 });
+      },
+    });
+    const frontend = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: (request) => application.fetch(request),
+    });
+    try {
+      await application.close();
+      config.port = Number(frontend.url.port);
+      application = createApplication(config, identity, upstream.url.origin);
+      const session = (await (
+        await fetch(new URL('/api/session', frontend.url))
+      ).json()) as { token: string };
+      const response = await fetch(
+        new URL('/_rspack/lazy/trigger?test=1', frontend.url),
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain' },
+          body: payload,
+        },
+      );
+      expect(response.status).toBe(204);
+      expect(forwardedRequest).toEqual({
+        path: '/_rspack/lazy/trigger?test=1',
+        method: 'POST',
+        contentType: 'text/plain',
+        body: payload,
+      });
+      expect(
+        (
+          await fetch(new URL('/_rspack/lazy/trigger', frontend.url), {
+            method: 'POST',
+            headers: { Origin: 'https://example.com' },
+            body: payload,
+          })
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await fetch(new URL('/api/unknown', frontend.url), {
+            method: 'POST',
+            headers: { 'X-Terminal-Token': session.token },
+            body: payload,
+          })
+        ).status,
+      ).toBe(404);
+    } finally {
+      await frontend.stop(true);
+      await upstream.stop(true);
+    }
+  });
+
   test('keeps protocol-relative-looking paths on the local development server', async () => {
     let forwardedUrl: string | undefined;
     const upstream = Bun.serve({
@@ -133,6 +208,14 @@ describe('development proxy', () => {
 });
 
 describe('local service boundaries', () => {
+  test('rejects POST requests to static pages without a development server', async () => {
+    expect((await call('/', { method: 'POST', body: '{}' })).status).toBe(405);
+    expect(
+      (await call('/_rspack/lazy/trigger', { method: 'POST', body: '{}' }))
+        .status,
+    ).toBe(405);
+  });
+
   test('requires a session token and rejects foreign origins and hostnames', async () => {
     expect(
       (await call('/api/instruments', { headers: { 'X-Terminal-Token': '' } }))

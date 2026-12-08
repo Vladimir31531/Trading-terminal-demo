@@ -95,8 +95,6 @@ export function createApplication(
   const distRoot = resolve(config.projectRoot, 'dist');
 
   async function servePage(request: Request): Promise<Response> {
-    if (!['GET', 'HEAD'].includes(request.method))
-      throw new HttpError(405, 'Метод не поддерживается.');
     const url = new URL(request.url);
     if (devOrigin) {
       const target = new URL(devOrigin);
@@ -108,6 +106,9 @@ export function createApplication(
         return await fetch(target, {
           headers,
           method: request.method,
+          body: ['GET', 'HEAD'].includes(request.method)
+            ? undefined
+            : request.body,
           signal: request.signal,
           decompress: false,
         });
@@ -118,6 +119,8 @@ export function createApplication(
         );
       }
     }
+    if (!['GET', 'HEAD'].includes(request.method))
+      throw new HttpError(405, 'Метод не поддерживается.');
     let path: string;
     try {
       path = decodeURIComponent(url.pathname);
