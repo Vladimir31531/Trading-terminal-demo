@@ -9,6 +9,43 @@ describe.skipIf(!localDatabase)(
   'personal cloud application with real PostgreSQL',
   () => {
     let cookie = '';
+    function reviewMutations(headers: Record<string, string>): Request[] {
+      const prefix = `test-http-review-${crypto.randomUUID()}`;
+      const draft = new URLSearchParams({
+        draft: '1',
+        uploadId: `${prefix}-upload`,
+        part: '0',
+        parts: '1',
+        name: 'review.png',
+        type: 'image/png',
+      });
+      const photoPath = `${origin}/api/history/photos/${prefix}-trade`;
+      return [
+        new Request(`${origin}/api/history`, {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'updateClosedTradeReview',
+            args: [
+              `${prefix}-session`,
+              `${prefix}-trade`,
+              {},
+              { hesitated: false, comment: '', photo: { mode: 'keep' } },
+            ],
+          }),
+        }),
+        new Request(`${photoPath}?${draft}`, {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/octet-stream' },
+          body: new Uint8Array([137, 80, 78, 71]),
+        }),
+        new Request(
+          `${photoPath}?draft=1&uploadId=${encodeURIComponent(`${prefix}-upload`)}`,
+          { method: 'DELETE', headers },
+        ),
+      ];
+    }
+
     beforeAll(async () => {
       await migrateDatabase();
       const response = await cloudFetch(
@@ -75,6 +112,44 @@ describe.skipIf(!localDatabase)(
         }),
       );
       expect(noHeader.status).toBe(403);
+    });
+
+    test('requires authentication to edit a review or upload and remove draft photos', async () => {
+      for (const request of reviewMutations({
+        Origin: origin,
+        'X-Terminal-Client': 'web',
+      }))
+        expect((await cloudFetch(request)).status).toBe(401);
+    });
+
+    test('rejects foreign origins for review edits and draft photo mutations despite valid authentication', async () => {
+      for (const request of reviewMutations({
+        Cookie: cookie,
+        Origin: 'https://attacker.example',
+        'X-Terminal-Client': 'web',
+      }))
+        expect((await cloudFetch(request)).status).toBe(403);
+    });
+
+    test('requires the application header for authenticated review edits and draft photo mutations', async () => {
+      for (const request of reviewMutations({
+        Cookie: cookie,
+        Origin: origin,
+      }))
+        expect((await cloudFetch(request)).status).toBe(403);
+    });
+
+    test('reports a missing recorded trade for an authenticated well-formed review edit', async () => {
+      const [request] = reviewMutations({
+        Cookie: cookie,
+        Origin: origin,
+        'X-Terminal-Client': 'web',
+      });
+      const response = await cloudFetch(request);
+      expect(response.status).toBe(404);
+      expect(await response.json()).toMatchObject({
+        message: expect.any(String),
+      });
     });
 
     test('provides the configured login origin on an alternate deployment address', async () => {

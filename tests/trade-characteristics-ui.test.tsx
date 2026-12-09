@@ -119,6 +119,43 @@ describe('trade characteristic columns', () => {
     expect(html).not.toContain('aria-label="Фильтр: Удаление сделки"');
   });
 
+  test('offers editing by trade ticket independently of deletion', () => {
+    const html = renderToStaticMarkup(
+      <TradingSessionHistory
+        session={session}
+        trades={[trade, { ...trade, id: 'second', ticket: 2 }]}
+        balanceHistory={[]}
+        onEditTrade={async () => undefined}
+      />,
+    );
+    expect(html).toContain(
+      'aria-label="Редактировать характеристики сделки #1"',
+    );
+    expect(html).toContain(
+      'aria-label="Редактировать характеристики сделки #2"',
+    );
+    expect(html).toContain('aria-label="Редактирование сделки"');
+    expect(html).not.toContain('aria-label="Удалить сделку #');
+    expect(html).not.toContain('aria-label="Фильтр: Редактирование сделки"');
+  });
+
+  test('extends an empty history across both independent trade actions', () => {
+    const html = renderToStaticMarkup(
+      <TradingSessionHistory
+        session={session}
+        trades={[]}
+        balanceHistory={[]}
+        characteristics={characteristics}
+        onEditTrade={async () => undefined}
+        onDeleteTrade={async () => undefined}
+      />,
+    );
+    expect(html).toContain('colSpan="15"');
+    expect(html).toContain('Закрытых сделок пока нет');
+    expect(html).toContain('aria-label="Редактирование сделки"');
+    expect(html).toContain('aria-label="Удаление сделки"');
+  });
+
   test('includes the delete column in an empty history when deletion is available', () => {
     const html = renderToStaticMarkup(
       <TradingSessionHistory

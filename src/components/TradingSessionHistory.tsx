@@ -1,4 +1,4 @@
-import { LoaderCircle, Trash2 } from 'lucide-react';
+import { LoaderCircle, Pencil, Trash2 } from 'lucide-react';
 import { useRef, useState } from 'react';
 import type { TradeCharacteristic } from '../domain/trade-characteristics';
 import {
@@ -8,11 +8,13 @@ import {
 import type {
   BalanceHistoryEntry,
   ClosedTrade,
+  TradeReviewDetails,
   TradingSession,
 } from '../domain/trading';
 import { CharacteristicFilterSelect } from './CharacteristicFilterSelect';
 import { TradeDateFilter } from './TradeDateFilter';
 import { TradePhotoPreview } from './TradePhotoPreview';
+import { TradeReviewForm } from './TradeReviewDialog';
 import { Button } from './ui/button';
 import {
   Dialog,
@@ -43,6 +45,11 @@ interface Props {
   balanceHistory: readonly BalanceHistoryEntry[];
   characteristics?: readonly TradeCharacteristic[];
   onDeleteTrade?: (trade: ClosedTrade) => Promise<void>;
+  onEditTrade?: (
+    trade: ClosedTrade,
+    values: Record<string, string>,
+    details: TradeReviewDetails,
+  ) => Promise<void>;
 }
 
 export function TradingSessionHistory(props: Props) {
@@ -55,9 +62,11 @@ function SessionHistory({
   balanceHistory,
   characteristics = [],
   onDeleteTrade,
+  onEditTrade,
 }: Props) {
   const [filters, setFilters] = useState<TradeHistoryFilters>({});
   const [deleting, setDeleting] = useState<ClosedTrade>();
+  const [editing, setEditing] = useState<ClosedTrade>();
   const [deletionBusy, setDeletionBusy] = useState(false);
   const [deletionError, setDeletionError] = useState<string>();
   const deletionPending = useRef(false);
@@ -276,6 +285,7 @@ function SessionHistory({
                 <th>Сомневался?</th>
                 <th>Комментарий</th>
                 <th>Фото</th>
+                {onEditTrade && <th aria-label="Редактирование сделки" />}
                 {onDeleteTrade && <th aria-label="Удаление сделки" />}
               </tr>
             </thead>
@@ -327,6 +337,21 @@ function SessionHistory({
                       '-'
                     )}
                   </td>
+                  {onEditTrade && (
+                    <td>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label={`Редактировать характеристики сделки #${trade.ticket}`}
+                        title="Редактировать характеристики сделки"
+                        disabled={deletionBusy}
+                        onClick={() => setEditing(trade)}
+                      >
+                        <Pencil size={14} />
+                      </Button>
+                    </td>
+                  )}
                   {onDeleteTrade && (
                     <td>
                       <Button
@@ -351,7 +376,10 @@ function SessionHistory({
                 <tr>
                   <td
                     colSpan={
-                      11 + characteristics.length + (onDeleteTrade ? 1 : 0)
+                      11 +
+                      characteristics.length +
+                      (onEditTrade ? 1 : 0) +
+                      (onDeleteTrade ? 1 : 0)
                     }
                     className="trading-empty-row"
                   >
@@ -409,6 +437,18 @@ function SessionHistory({
           </table>
         </div>
       </section>
+      {editing && onEditTrade && (
+        <TradeReviewForm
+          key={editing.id}
+          trade={editing}
+          characteristics={characteristics}
+          onCancel={() => setEditing(undefined)}
+          onSave={async (values, details) => {
+            await onEditTrade(editing, values, details);
+            setEditing(undefined);
+          }}
+        />
+      )}
       <Dialog
         open={Boolean(deleting)}
         onOpenChange={(open) => {

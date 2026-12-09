@@ -309,6 +309,32 @@ describe('cloud trading history request validation', () => {
     ).rejects.toMatchObject({ status: 400 });
   });
 
+  test('rejects malformed review edits and financial fields before querying history', async () => {
+    for (const [selections, details] of [
+      [null, {}],
+      [{ setup: 1 }, {}],
+      [{}, { profit: 999 }],
+      [{}, { hesitated: 'yes' }],
+      [{}, { comment: 7 }],
+      [{}, { photo: { mode: 'replace', uploadId: '' } }],
+      [{}, { photo: { mode: 'unknown' } }],
+      [{}, { photo: { mode: ['remove'] } }],
+      [{}, { photo: { mode: { toString: null } } }],
+    ])
+      await expect(
+        handleHistory(
+          post('updateClosedTradeReview', [
+            session.id,
+            'trade',
+            selections,
+            details,
+          ]),
+          disconnected,
+          'owner',
+        ),
+      ).rejects.toMatchObject({ status: 400 });
+  });
+
   test('keeps normal staging and checkpoints free of unconfirmed review attachments', async () => {
     const pending = review();
     const withPhoto = {
@@ -386,11 +412,55 @@ integration('cloud trading history PostgreSQL transactions', () => {
     owners.push(owner);
     return { owner, store: new PostgresTradingStore(sql, owner) };
   }
+  async function uploadReviewPhoto(
+    owner: string,
+    tradeId: string,
+    uploadId: string,
+    bytes: number[],
+    options: {
+      draft?: boolean;
+      part?: number;
+      parts?: number;
+      name?: string;
+    } = {},
+  ) {
+    const query = new URLSearchParams({
+      part: String(options.part ?? 0),
+      parts: String(options.parts ?? 1),
+      name: options.name ?? 'photo.png',
+      type: 'image/png',
+      uploadId,
+    });
+    if (options.draft) query.set('draft', '1');
+    return handleHistory(
+      new Request(
+        `https://terminal.example/api/history/photos/${encodeURIComponent(tradeId)}?${query}`,
+        { method: 'POST', body: new Uint8Array(bytes) },
+      ),
+      sql,
+      owner,
+    );
+  }
+  async function photoBytes(store: PostgresTradingStore, tradeId: string) {
+    const response = await store.getPhoto(
+      tradeId,
+      new AbortController().signal,
+    );
+    return [...new Uint8Array(await response.arrayBuffer())];
+  }
   beforeAll(async () => {
     sql = new SQL(process.env.CLOUD_TEST_DATABASE_URL as string, { max: 4 });
     await sql.unsafe(
       await Bun.file(
         new URL('../server/cloud/migrations/001-history.sql', import.meta.url),
+      ).text(),
+    );
+    await sql.unsafe(
+      await Bun.file(
+        new URL(
+          '../server/cloud/migrations/004-review-photo-parts.sql',
+          import.meta.url,
+        ),
       ).text(),
     );
   });
@@ -401,6 +471,442 @@ integration('cloud trading history PostgreSQL transactions', () => {
       await sql`DELETE FROM terminal_characteristics WHERE owner_id=${owner}`;
     }
     await sql.close();
+  });
+
+  test('edits a recorded trade review without changing execution, balances or saved simulation', async () => {
+    const { store } = client();
+    await store.startSession(session);
+    const pending = review();
+    await store.stageClosedTrade(pending);
+    await store.saveClosedTrade(pending.trade, pending.balanceEntry);
+    await store.saveSimulation(checkpoint(1005));
+    await store.saveCharacteristic({
+      id: 'setup',
+      name: 'Setup',
+      values: ['A', 'B'],
+      createdAt: 1,
+    });
+    const beforeSession = await store.getSession(session.id);
+    const beforeBalances = await store.list('balance', session.id, null);
+    const beforeCheckpoint = await store.getSavedSimulation(session.id);
+    const beforeTrade = (await store.list('trades', session.id, null))
+      .items[0] as ClosedTrade;
+
+    await store.updateClosedTradeReview(
+      session.id,
+      pending.trade.id,
+      { setup: 'B' },
+      { hesitated: true, comment: 'After' },
+    );
+
+    expect((await store.list('trades', session.id, null)).items).toEqual([
+      {
+        ...beforeTrade,
+        characteristics: { setup: 'B' },
+        hesitated: true,
+        comment: 'After',
+      },
+    ]);
+    expect(await store.getSession(session.id)).toEqual(beforeSession);
+    expect(await store.list('balance', session.id, null)).toEqual(
+      beforeBalances,
+    );
+    expect(await store.getSavedSimulation(session.id)).toEqual(
+      beforeCheckpoint,
+    );
+    expect((await store.list('reviews', undefined, null)).items).toEqual([]);
+  });
+
+  test('keeps the published photo until a complete draft and review are saved together', async () => {
+    const { owner, store } = client();
+    const pending = review();
+    await store.startSession(session);
+    await store.stageClosedTrade(pending);
+    await uploadReviewPhoto(owner, pending.trade.id, 'old', [1, 2, 3], {
+      name: 'old.png',
+    });
+    await store.saveClosedTrade(
+      {
+        ...pending.trade,
+        photo: { name: 'old.png', url: '/api/history/photos/trade-1' },
+      },
+      pending.balanceEntry,
+    );
+    const beforeSession = await store.getSession(session.id);
+    const beforeBalances = await store.list('balance', session.id, null);
+    await uploadReviewPhoto(owner, pending.trade.id, 'replacement', [4, 5], {
+      draft: true,
+      parts: 2,
+      name: 'new.png',
+    });
+    expect(await photoBytes(store, pending.trade.id)).toEqual([1, 2, 3]);
+    expect(
+      await rejected(
+        store.updateClosedTradeReview(
+          session.id,
+          pending.trade.id,
+          {},
+          { photo: { mode: 'replace', uploadId: 'replacement' } },
+        ),
+      ),
+    ).toMatchObject({ status: 409 });
+    expect(await photoBytes(store, pending.trade.id)).toEqual([1, 2, 3]);
+    await uploadReviewPhoto(owner, pending.trade.id, 'replacement', [6], {
+      draft: true,
+      part: 1,
+      parts: 2,
+      name: 'new.png',
+    });
+    expect(
+      await rejected(
+        store.updateClosedTradeReview(
+          session.id,
+          pending.trade.id,
+          { invented: 'bad' },
+          { photo: { mode: 'replace', uploadId: 'replacement' } },
+        ),
+      ),
+    ).toMatchObject({ status: 400 });
+    expect(await photoBytes(store, pending.trade.id)).toEqual([1, 2, 3]);
+    for (let retry = 0; retry < 2; retry++)
+      await store.updateClosedTradeReview(
+        session.id,
+        pending.trade.id,
+        {},
+        {
+          comment: 'Photo saved',
+          photo: { mode: 'replace', uploadId: 'replacement' },
+        },
+      );
+    expect(await photoBytes(store, pending.trade.id)).toEqual([4, 5, 6]);
+    expect(
+      (await store.list('trades', session.id, null)).items[0],
+    ).toMatchObject({
+      comment: 'Photo saved',
+      photo: { name: 'new.png', url: '/api/history/photos/trade-1' },
+    });
+    expect(await store.getSession(session.id)).toEqual(beforeSession);
+    expect(await store.list('balance', session.id, null)).toEqual(
+      beforeBalances,
+    );
+  });
+
+  test('preserves historical choices in ended sessions and clears only explicit current choices', async () => {
+    const { store } = client();
+    const stored = {
+      ...review().trade,
+      characteristics: { setup: 'Archived', removed: 'Old' },
+      comment: 'Original',
+      hesitated: true,
+    };
+    await store.importLegacy({
+      table: 'sessions',
+      records: [
+        {
+          ...session,
+          endedAt: 200_000,
+          tradeCount: 1,
+          totalProfit: 5,
+          balance: 1005,
+        },
+      ],
+    });
+    await store.importLegacy({ table: 'trades', records: [stored] });
+    await store.saveCharacteristic({
+      id: 'setup',
+      name: 'Setup',
+      values: ['A', 'B'],
+      createdAt: 1,
+    });
+    await store.saveCharacteristic({
+      id: 'later',
+      name: 'Created later',
+      values: ['X'],
+      createdAt: 2,
+    });
+    await store.updateClosedTradeReview(
+      session.id,
+      stored.id,
+      { setup: 'Archived' },
+      {},
+    );
+    expect((await store.list('trades', session.id, null)).items[0]).toEqual(
+      stored,
+    );
+    await store.updateClosedTradeReview(
+      session.id,
+      stored.id,
+      { setup: '' },
+      { comment: '', hesitated: false },
+    );
+    expect((await store.list('trades', session.id, null)).items[0]).toEqual({
+      ...stored,
+      characteristics: { removed: 'Old' },
+      comment: undefined,
+      hesitated: false,
+    });
+    await Promise.all([
+      store.updateClosedTradeReview(
+        session.id,
+        stored.id,
+        { setup: 'A' },
+        { comment: 'New' },
+      ),
+      store.updateClosedTradeReview(
+        session.id,
+        stored.id,
+        {},
+        { hesitated: true },
+      ),
+    ]);
+    const expected = {
+      ...stored,
+      characteristics: { setup: 'A', removed: 'Old' },
+      comment: 'New',
+      hesitated: true,
+    };
+    expect((await store.list('trades', session.id, null)).items[0]).toEqual(
+      expected,
+    );
+    const invalidChanges: Record<string, string>[] = [
+      { setup: 'Invented' },
+      { removed: 'Changed' },
+      { removed: '' },
+      { unknown: 'Old' },
+    ];
+    for (const changes of invalidChanges) {
+      expect(
+        await rejected(
+          store.updateClosedTradeReview(session.id, stored.id, changes, {}),
+        ),
+      ).toMatchObject({ status: 400 });
+      expect((await store.list('trades', session.id, null)).items[0]).toEqual(
+        expected,
+      );
+    }
+  });
+
+  test('scopes recorded review edits and drafts to the owner and exact session', async () => {
+    const { owner, store } = client();
+    const other = client();
+    const pending = review();
+    await store.startSession(session);
+    await store.startSession({ ...session, id: 'other-session' });
+    await store.stageClosedTrade(pending);
+    expect(
+      await rejected(
+        store.updateClosedTradeReview(session.id, pending.trade.id, {}, {}),
+      ),
+    ).toMatchObject({ status: 404 });
+    expect(
+      await rejected(
+        uploadReviewPhoto(owner, pending.trade.id, 'draft', [1], {
+          draft: true,
+        }),
+      ),
+    ).toMatchObject({ status: 404 });
+    await store.saveClosedTrade(pending.trade, pending.balanceEntry);
+    await other.store.startSession(session);
+    for (const operation of [
+      () =>
+        other.store.updateClosedTradeReview(
+          session.id,
+          pending.trade.id,
+          {},
+          {},
+        ),
+      () =>
+        store.updateClosedTradeReview(
+          'other-session',
+          pending.trade.id,
+          {},
+          {},
+        ),
+      () =>
+        uploadReviewPhoto(other.owner, pending.trade.id, 'draft', [1], {
+          draft: true,
+        }),
+    ])
+      expect(await rejected(operation())).toMatchObject({ status: 404 });
+    expect(
+      (await store.list('trades', session.id, null)).items[0],
+    ).toMatchObject({ profit: 5, characteristics: {} });
+    expect((await other.store.list('trades', session.id, null)).items).toEqual(
+      [],
+    );
+  });
+
+  test('cancels drafts without exposing unpublished photos and atomically removes published photos', async () => {
+    const { owner, store } = client();
+    const pending = review();
+    await store.startSession(session);
+    await store.stageClosedTrade(pending);
+    await store.saveClosedTrade(pending.trade, pending.balanceEntry);
+    await uploadReviewPhoto(owner, pending.trade.id, 'cancel', [7], {
+      draft: true,
+    });
+    expect(
+      await rejected(
+        store.getPhoto(pending.trade.id, new AbortController().signal),
+      ),
+    ).toMatchObject({ status: 404 });
+    for (let retry = 0; retry < 2; retry++) {
+      const response = await handleHistory(
+        new Request(
+          'https://terminal.example/api/history/photos/trade-1?draft=1&uploadId=cancel',
+          { method: 'DELETE' },
+        ),
+        sql,
+        owner,
+      );
+      expect(response.status).toBe(200);
+    }
+    expect(
+      await rejected(
+        store.updateClosedTradeReview(
+          session.id,
+          pending.trade.id,
+          {},
+          { photo: { mode: 'replace', uploadId: 'cancel' } },
+        ),
+      ),
+    ).toMatchObject({ status: 409 });
+    await uploadReviewPhoto(owner, pending.trade.id, 'new', [8, 9], {
+      draft: true,
+    });
+    await store.updateClosedTradeReview(
+      session.id,
+      pending.trade.id,
+      {},
+      { photo: { mode: 'replace', uploadId: 'new' } },
+    );
+    expect(await photoBytes(store, pending.trade.id)).toEqual([8, 9]);
+    const before = await store.getSession(session.id);
+    await store.updateClosedTradeReview(
+      session.id,
+      pending.trade.id,
+      {},
+      { photo: { mode: 'remove' } },
+    );
+    expect(
+      (await store.list('trades', session.id, null)).items[0],
+    ).not.toHaveProperty('photo');
+    expect(
+      await rejected(
+        store.getPhoto(pending.trade.id, new AbortController().signal),
+      ),
+    ).toMatchObject({ status: 404 });
+    expect(await store.getSession(session.id)).toEqual(before);
+  });
+
+  test('supersedes only staged uploads and preserves history when the additive migration is repeated', async () => {
+    const { owner, store } = client();
+    const pending = review();
+    await store.startSession(session);
+    await store.stageClosedTrade(pending);
+    await uploadReviewPhoto(owner, pending.trade.id, 'published', [1]);
+    await store.saveClosedTrade(
+      {
+        ...pending.trade,
+        photo: { name: 'photo.png', url: '/api/history/photos/trade-1' },
+      },
+      pending.balanceEntry,
+    );
+    const before = await store.list('trades', session.id, null);
+    await sql.unsafe(
+      await Bun.file(
+        new URL(
+          '../server/cloud/migrations/004-review-photo-parts.sql',
+          import.meta.url,
+        ),
+      ).text(),
+    );
+    expect(await store.list('trades', session.id, null)).toEqual(before);
+    expect(await photoBytes(store, pending.trade.id)).toEqual([1]);
+    await uploadReviewPhoto(owner, pending.trade.id, 'abandoned', [2], {
+      draft: true,
+      parts: 2,
+    });
+    expect(
+      await rejected(
+        uploadReviewPhoto(owner, pending.trade.id, 'abandoned', [3], {
+          draft: true,
+          part: 1,
+          parts: 2,
+          name: 'different.png',
+        }),
+      ),
+    ).toMatchObject({ status: 409 });
+    await uploadReviewPhoto(owner, pending.trade.id, 'active', [4], {
+      draft: true,
+    });
+    expect(
+      await rejected(
+        store.updateClosedTradeReview(
+          session.id,
+          pending.trade.id,
+          {},
+          { photo: { mode: 'replace', uploadId: 'abandoned' } },
+        ),
+      ),
+    ).toMatchObject({ status: 409 });
+    expect(await photoBytes(store, pending.trade.id)).toEqual([1]);
+    await store.updateClosedTradeReview(
+      session.id,
+      pending.trade.id,
+      {},
+      { photo: { mode: 'replace', uploadId: 'active' } },
+    );
+    expect(await photoBytes(store, pending.trade.id)).toEqual([4]);
+  });
+
+  test('does not mix old and new photo chunks when an edit commits during a download', async () => {
+    const { owner, store } = client();
+    const pending = review();
+    await store.startSession(session);
+    await store.stageClosedTrade(pending);
+    for (let part = 0; part < 3; part++)
+      await uploadReviewPhoto(owner, pending.trade.id, 'old', [part + 1], {
+        part,
+        parts: 3,
+      });
+    await store.saveClosedTrade(
+      {
+        ...pending.trade,
+        photo: { name: 'photo.png', url: '/api/history/photos/trade-1' },
+      },
+      pending.balanceEntry,
+    );
+    const response = await store.getPhoto(
+      pending.trade.id,
+      new AbortController().signal,
+    );
+    const reader = response.body?.getReader();
+    expect(reader).toBeDefined();
+    expect([...((await reader?.read())?.value ?? [])]).toEqual([1]);
+    await uploadReviewPhoto(owner, pending.trade.id, 'new', [9, 9, 9], {
+      draft: true,
+    });
+    await store.updateClosedTradeReview(
+      session.id,
+      pending.trade.id,
+      {},
+      { photo: { mode: 'replace', uploadId: 'new' } },
+    );
+    const received: number[] = [];
+    let changed = false;
+    try {
+      while (reader) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        received.push(...chunk.value);
+      }
+    } catch {
+      changed = true;
+    }
+    expect(changed).toBe(true);
+    expect(received).not.toContain(9);
+    expect(await photoBytes(store, pending.trade.id)).toEqual([9, 9, 9]);
   });
 
   test('preflights all six tables before their parent sessions exist without importing anything', async () => {

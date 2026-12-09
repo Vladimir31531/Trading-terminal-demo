@@ -5,6 +5,7 @@ import { validateSimulationSettings } from '../../src/domain/simulation';
 import {
   normalizeTradeCharacteristic,
   type TradeCharacteristic,
+  validateTradeCharacteristicEdits,
   validateTradeCharacteristicSelections,
 } from '../../src/domain/trade-characteristics';
 import {
@@ -53,6 +54,12 @@ export interface LegacyConflict {
 }
 export interface LegacyCheckResult {
   conflicts: LegacyConflict[];
+}
+
+export interface ClosedTradeReviewChanges {
+  hesitated?: boolean;
+  comment?: string;
+  photo?: { mode: 'keep' | 'remove' } | { mode: 'replace'; uploadId: string };
 }
 
 function check(condition: unknown, message: string): asserts condition {
@@ -776,6 +783,112 @@ export class PostgresTradingStore {
     });
   }
 
+  async updateClosedTradeReview(
+    sessionId: string,
+    tradeId: string,
+    selections: Readonly<Record<string, string>>,
+    details: ClosedTradeReviewChanges,
+  ): Promise<void> {
+    id(sessionId);
+    id(tradeId);
+    const changes = object(selections);
+    const notes = object(details);
+    check(
+      Object.values(changes).every((value) => typeof value === 'string') &&
+        Object.keys(notes).every((key) =>
+          ['hesitated', 'comment', 'photo'].includes(key),
+        ) &&
+        (notes.hesitated === undefined ||
+          typeof notes.hesitated === 'boolean') &&
+        (notes.comment === undefined || typeof notes.comment === 'string'),
+      'Некорректные характеристики или заметки сделки.',
+    );
+    const photo =
+      notes.photo === undefined ? { mode: 'keep' } : object(notes.photo);
+    check(
+      typeof photo.mode === 'string' &&
+        ['keep', 'remove', 'replace'].includes(photo.mode),
+      'Некорректное изменение фото.',
+    );
+    const uploadId = photo.mode === 'replace' ? id(photo.uploadId) : undefined;
+    await this.sql.begin(async (tx) => {
+      await this.lockedSession(tx, sessionId);
+      const rows = await tx<
+        Row<StoredTrade>[]
+      >`SELECT payload FROM terminal_trades WHERE owner_id=${this.ownerId} AND session_id=${sessionId} AND id=${tradeId} FOR UPDATE`;
+      const trade = rows[0]?.payload;
+      if (!trade)
+        throw new HttpError(404, 'Записанная сделка больше не существует.');
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${this.ownerId},0))`;
+      const definitions = await tx<
+        Row<TradeCharacteristic>[]
+      >`SELECT payload FROM terminal_characteristics WHERE owner_id=${this.ownerId} ORDER BY created_at`;
+      const characteristics = definitions.map(({ payload }) => payload);
+      try {
+        validateTradeCharacteristicEdits(
+          characteristics,
+          selections,
+          trade.characteristics ?? {},
+        );
+      } catch (cause) {
+        throw new HttpError(
+          400,
+          cause instanceof Error
+            ? cause.message
+            : 'Проверьте характеристики сделки.',
+        );
+      }
+      const selected = { ...trade.characteristics, ...selections };
+      for (const [key, value] of Object.entries(selections))
+        if (value === '' && characteristics.some((item) => item.id === key))
+          delete selected[key];
+      const updated: StoredTrade = { ...trade, characteristics: selected };
+      if (notes.hesitated !== undefined)
+        updated.hesitated = notes.hesitated as boolean;
+      if (notes.comment !== undefined)
+        updated.comment = (notes.comment as string) || undefined;
+      if (photo.mode === 'remove') {
+        await tx`DELETE FROM terminal_photos WHERE owner_id=${this.ownerId} AND trade_id=${tradeId}`;
+        updated.photo = undefined;
+      } else if (uploadId) {
+        const published = await tx<
+          { name: string }[]
+        >`SELECT name FROM terminal_photos WHERE owner_id=${this.ownerId} AND trade_id=${tradeId} AND upload_id=${uploadId} AND complete=true`;
+        let name = published[0]?.name;
+        if (!name) {
+          const drafts = await tx<
+            {
+              name: string;
+              mime_type: string;
+              parts: number;
+              count: string | number;
+            }[]
+          >`SELECT name,mime_type,parts,count(*) AS count FROM terminal_review_photo_parts WHERE owner_id=${this.ownerId} AND trade_id=${tradeId} AND upload_id=${uploadId} GROUP BY name,mime_type,parts LIMIT 2`;
+          const draft = drafts[0];
+          if (
+            drafts.length !== 1 ||
+            !draft ||
+            Number(draft.count) !== draft.parts
+          )
+            throw new HttpError(
+              409,
+              'Дождитесь завершения загрузки фото или загрузите его заново.',
+            );
+          await tx`DELETE FROM terminal_photos WHERE owner_id=${this.ownerId} AND trade_id=${tradeId}`;
+          await tx`INSERT INTO terminal_photos (owner_id,trade_id,session_id,name,mime_type,upload_id,parts,complete) VALUES (${this.ownerId},${tradeId},${sessionId},${draft.name},${draft.mime_type},${uploadId},${draft.parts},true)`;
+          await tx`INSERT INTO terminal_photo_parts (owner_id,trade_id,part,bytes) SELECT owner_id,trade_id,part,bytes FROM terminal_review_photo_parts WHERE owner_id=${this.ownerId} AND trade_id=${tradeId} AND upload_id=${uploadId}`;
+          name = draft.name;
+        }
+        updated.photo = {
+          name,
+          url: `/api/history/photos/${encodeURIComponent(tradeId)}`,
+        };
+        await tx`DELETE FROM terminal_review_photo_parts WHERE owner_id=${this.ownerId} AND trade_id=${tradeId} AND upload_id=${uploadId}`;
+      }
+      await tx`UPDATE terminal_trades SET payload=${updated}::jsonb WHERE owner_id=${this.ownerId} AND session_id=${sessionId} AND id=${tradeId}`;
+    });
+  }
+
   async saveSimulation(value: SavedSimulation): Promise<void> {
     const saved = checkpointValue(value);
     await this.sql.begin(async (tx) => {
@@ -934,6 +1047,41 @@ export class PostgresTradingStore {
       bytes.byteLength > 0 && bytes.byteLength <= PHOTO_PART_BYTES,
       'Часть фото слишком велика.',
     );
+    if (url.searchParams.get('draft') === '1') {
+      await this.sql.begin(async (tx) => {
+        const trades = await tx<
+          { session_id: string }[]
+        >`SELECT session_id FROM terminal_trades WHERE owner_id=${this.ownerId} AND id=${tradeId}`;
+        const sessionId = trades[0]?.session_id;
+        if (!sessionId)
+          throw new HttpError(404, 'Записанная сделка больше не существует.');
+        await this.lockedSession(tx, sessionId);
+        const exists = await tx<
+          { id: string }[]
+        >`SELECT id FROM terminal_trades WHERE owner_id=${this.ownerId} AND id=${tradeId} AND session_id=${sessionId}`;
+        if (!exists.length)
+          throw new HttpError(404, 'Записанная сделка больше не существует.');
+        const drafts = await tx<
+          { name: string; mime_type: string; parts: number }[]
+        >`SELECT name,mime_type,parts FROM terminal_review_photo_parts WHERE owner_id=${this.ownerId} AND trade_id=${tradeId} AND upload_id=${uploadId} LIMIT 1`;
+        const draft = drafts[0];
+        if (
+          (!draft && part !== 0) ||
+          (draft &&
+            (draft.name !== name ||
+              draft.mime_type !== mime ||
+              draft.parts !== parts))
+        )
+          throw new HttpError(
+            409,
+            'Загрузка фото изменилась. Загрузите его заново.',
+          );
+        if (part === 0)
+          await tx`DELETE FROM terminal_review_photo_parts WHERE owner_id=${this.ownerId} AND trade_id=${tradeId} AND upload_id<>${uploadId}`;
+        await tx`INSERT INTO terminal_review_photo_parts (owner_id,trade_id,upload_id,part,parts,name,mime_type,bytes) VALUES (${this.ownerId},${tradeId},${uploadId},${part},${parts},${name},${mime},${bytes}) ON CONFLICT (owner_id,trade_id,upload_id,part) DO UPDATE SET bytes=EXCLUDED.bytes`;
+      });
+      return;
+    }
     await this.sql.begin(async (tx) => {
       const target = await tx<
         { session_id: string }[]
@@ -982,11 +1130,24 @@ export class PostgresTradingStore {
     });
   }
 
+  async discardReviewPhoto(tradeId: string, uploadId: string): Promise<void> {
+    id(tradeId);
+    id(uploadId);
+    await this.sql.begin(async (tx) => {
+      const trades = await tx<
+        { session_id: string }[]
+      >`SELECT session_id FROM terminal_trades WHERE owner_id=${this.ownerId} AND id=${tradeId}`;
+      if (!trades[0]) return;
+      await this.lockedSession(tx, trades[0].session_id);
+      await tx`DELETE FROM terminal_review_photo_parts WHERE owner_id=${this.ownerId} AND trade_id=${tradeId} AND upload_id=${uploadId}`;
+    });
+  }
+
   async getPhoto(tradeId: string, signal: AbortSignal): Promise<Response> {
     id(tradeId);
     const photos = await this.sql<
-      { mime_type: string; parts: number }[]
-    >`SELECT mime_type,parts FROM terminal_photos WHERE owner_id=${this.ownerId} AND trade_id=${tradeId} AND complete=true`;
+      { mime_type: string; parts: number; upload_id: string }[]
+    >`SELECT mime_type,parts,upload_id FROM terminal_photos WHERE owner_id=${this.ownerId} AND trade_id=${tradeId} AND complete=true`;
     const photo = photos[0];
     if (!photo) throw new HttpError(404, 'Фото не найдено.');
     let part = 0;
@@ -1006,7 +1167,7 @@ export class PostgresTradingStore {
           try {
             const rows = await sql<
               { bytes: Uint8Array }[]
-            >`SELECT bytes FROM terminal_photo_parts WHERE owner_id=${ownerId} AND trade_id=${tradeId} AND part=${part++}`;
+            >`SELECT p.bytes FROM terminal_photo_parts p JOIN terminal_photos photo ON photo.owner_id=p.owner_id AND photo.trade_id=p.trade_id WHERE p.owner_id=${ownerId} AND p.trade_id=${tradeId} AND p.part=${part++} AND photo.upload_id=${photo.upload_id} AND photo.complete=true`;
             if (!rows[0]) throw new Error('Часть фото не найдена.');
             // Bun may transfer a stream chunk; keep the driver's shared receive buffer intact.
             controller.enqueue(Uint8Array.from(rows[0].bytes));
@@ -1377,6 +1538,13 @@ export async function handleHistory(
       await store.uploadPhoto(request, tradeId);
       return json(null);
     }
+    if (request.method === 'DELETE' && url.searchParams.get('draft') === '1') {
+      await store.discardReviewPhoto(
+        tradeId,
+        id(url.searchParams.get('uploadId')),
+      );
+      return json(null);
+    }
     throw new HttpError(405, 'Метод не поддерживается.');
   }
   if (url.pathname !== '/api/history')
@@ -1440,6 +1608,14 @@ export async function handleHistory(
       await store.saveClosedTrade(
         args[0] as ClosedTrade,
         args[1] as BalanceHistoryEntry,
+      );
+      break;
+    case 'updateClosedTradeReview':
+      await store.updateClosedTradeReview(
+        id(args[0]),
+        id(args[1]),
+        args[2] as Record<string, string>,
+        args[3] as ClosedTradeReviewChanges,
       );
       break;
     case 'saveSimulation':

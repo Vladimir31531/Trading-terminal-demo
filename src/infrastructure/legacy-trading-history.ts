@@ -3,6 +3,7 @@ import type { SavedSimulation } from '../domain/saved-simulation';
 import {
   normalizeTradeCharacteristic,
   type TradeCharacteristic,
+  validateTradeCharacteristicEdits,
   validateTradeCharacteristicSelections,
 } from '../domain/trade-characteristics';
 import {
@@ -13,6 +14,7 @@ import type {
   BalanceHistoryEntry,
   ClosedTrade,
   PendingTradeReview,
+  TradeReviewDetails,
   TradingSession,
   TradingSessionSummary,
 } from '../domain/trading';
@@ -276,6 +278,43 @@ export const tradingHistory = {
           balance: entry.balance,
         });
         await database.pendingTradeReviews.delete(trade.id);
+      },
+    );
+  },
+
+  async updateClosedTradeReview(
+    sessionId: string,
+    tradeId: string,
+    selections: Record<string, string>,
+    details: TradeReviewDetails,
+  ): Promise<void> {
+    await database.transaction(
+      'rw',
+      database.trades,
+      database.tradeCharacteristics,
+      async () => {
+        const trade = await database.trades.get(tradeId);
+        if (!trade || trade.sessionId !== sessionId)
+          throw new Error('Сделка больше не существует.');
+        const characteristics = await database.tradeCharacteristics.toArray();
+        validateTradeCharacteristicEdits(
+          characteristics,
+          selections,
+          trade.characteristics ?? {},
+        );
+        const updatedSelections = { ...trade.characteristics, ...selections };
+        for (const item of characteristics) {
+          if (selections[item.id] === '') delete updatedSelections[item.id];
+        }
+        const updated: ClosedTrade = {
+          ...trade,
+          characteristics: updatedSelections,
+          comment: details.comment?.trim() || undefined,
+          photo: details.photo,
+        };
+        if (details.hesitated !== undefined)
+          updated.hesitated = details.hesitated;
+        await database.trades.put(updated);
       },
     );
   },

@@ -213,4 +213,158 @@ describe('cloud history transport', () => {
       '/api/history?resource=checkpoint&id=one%20%26%20two',
     ]);
   });
+
+  test('edits review fields without resending execution data or reuploading an existing photo', async () => {
+    const requests: { path: string; payload: unknown }[] = [];
+    globalThis.fetch = (async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      requests.push({
+        path: String(input),
+        payload: JSON.parse(String(init?.body)),
+      });
+      return Response.json(null);
+    }) as unknown as typeof fetch;
+    await tradingHistory.updateClosedTradeReview(
+      trade.sessionId,
+      trade.id,
+      {
+        setup: 'Пробой',
+        removed: 'Старое значение',
+      },
+      {
+        hesitated: true,
+        comment: 'Проверил вход\nПовторно',
+        photo: { name: 'original.png', url: '/api/history/photos/trade%20one' },
+      },
+    );
+    expect(requests).toEqual([
+      {
+        path: '/api/history',
+        payload: {
+          action: 'updateClosedTradeReview',
+          args: [
+            trade.sessionId,
+            trade.id,
+            { setup: 'Пробой', removed: 'Старое значение' },
+            {
+              hesitated: true,
+              comment: 'Проверил вход\nПовторно',
+              photo: { mode: 'keep' },
+            },
+          ],
+        },
+      },
+    ]);
+  });
+
+  test('explicitly clears an empty selection, comment and removed photo', async () => {
+    let payload: unknown;
+    globalThis.fetch = (async (
+      _input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      payload = JSON.parse(String(init?.body));
+      return Response.json(null);
+    }) as unknown as typeof fetch;
+    await tradingHistory.updateClosedTradeReview(
+      trade.sessionId,
+      trade.id,
+      { setup: '' },
+      { hesitated: false },
+    );
+    expect(payload).toEqual({
+      action: 'updateClosedTradeReview',
+      args: [
+        trade.sessionId,
+        trade.id,
+        { setup: '' },
+        { hesitated: false, comment: '', photo: { mode: 'remove' } },
+      ],
+    });
+  });
+
+  test.each([false, true])(
+    'stages replacement photo parts and cleans up a failed confirmation: %s',
+    async (failConfirmation) => {
+      const parts: {
+        uploadId: string;
+        draft: string | null;
+        bytes: number;
+      }[] = [];
+      const cleanup: string[] = [];
+      let confirmation:
+        | {
+            action: string;
+            args: [
+              string,
+              string,
+              unknown,
+              { photo: { mode: string; uploadId: string } },
+            ];
+          }
+        | undefined;
+      globalThis.fetch = (async (
+        input: string | URL | Request,
+        init?: RequestInit,
+      ) => {
+        const url = new URL(String(input), 'http://localhost');
+        if (url.pathname === '/api/history') {
+          confirmation = JSON.parse(String(init?.body));
+          return failConfirmation
+            ? Response.json(
+                { message: 'Сохранение не выполнено.' },
+                { status: 409 },
+              )
+            : Response.json(null);
+        }
+        if (init?.method === 'DELETE') {
+          cleanup.push(
+            `${url.searchParams.get('draft')}:${url.searchParams.get('uploadId')}`,
+          );
+          return Response.json(null);
+        }
+        const body = init?.body;
+        if (!(body instanceof Blob))
+          throw new Error('Expected binary photo part.');
+        const uploadId = url.searchParams.get('uploadId');
+        if (!uploadId) throw new Error('Expected photo upload ID.');
+        parts.push({
+          uploadId,
+          draft: url.searchParams.get('draft'),
+          bytes: body.size,
+        });
+        return Response.json(null);
+      }) as unknown as typeof fetch;
+      const update = tradingHistory.updateClosedTradeReview(
+        trade.sessionId,
+        trade.id,
+        {},
+        {
+          photo: {
+            name: 'replacement.png',
+            blob: new Blob([new Uint8Array(1_600_000)], { type: 'image/png' }),
+          },
+        },
+      );
+      if (failConfirmation)
+        await expect(update).rejects.toThrow('Сохранение не выполнено.');
+      else await update;
+      expect(parts).toHaveLength(3);
+      expect(
+        parts.every((part) => part.draft === '1' && part.bytes <= 750 * 1024),
+      ).toBe(true);
+      expect(parts.reduce((sum, part) => sum + part.bytes, 0)).toBe(1_600_000);
+      expect(new Set(parts.map((part) => part.uploadId)).size).toBe(1);
+      expect(confirmation?.action).toBe('updateClosedTradeReview');
+      expect(confirmation?.args[3].photo).toEqual({
+        mode: 'replace',
+        uploadId: parts[0].uploadId,
+      });
+      expect(cleanup).toEqual(
+        failConfirmation ? [`1:${parts[0].uploadId}`] : [],
+      );
+    },
+  );
 });

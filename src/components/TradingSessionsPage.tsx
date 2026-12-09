@@ -72,9 +72,13 @@ export function TradingSessionsPage({
   );
   const [characteristicsError, setCharacteristicsError] = useState<string>();
   const [characteristicsLoading, setCharacteristicsLoading] = useState(true);
+  const [tradesLoaded, setTradesLoaded] = useState(false);
+  const [balanceLoaded, setBalanceLoaded] = useState(false);
+  const [characteristicsLoaded, setCharacteristicsLoaded] = useState(false);
   const selected = sessions.find((session) => session.id === selectedId);
   const detailError =
     error ?? tradesError ?? balanceError ?? characteristicsError;
+  const retainDetails = tradesLoaded && balanceLoaded && characteristicsLoaded;
   const savedBySession = new Map(
     savedSimulations.map((saved) => [saved.sessionId, saved]),
   );
@@ -85,6 +89,7 @@ export function TradingSessionsPage({
         setCharacteristics(items);
         setCharacteristicsError(undefined);
         setCharacteristicsLoading(false);
+        setCharacteristicsLoaded(true);
       },
       (cause) => {
         setCharacteristicsError(
@@ -101,6 +106,7 @@ export function TradingSessionsPage({
     return tradingHistory.watchSessions(
       (items) => {
         setSessions(items);
+        setError(undefined);
         setLoading(false);
       },
       (cause) => {
@@ -117,6 +123,8 @@ export function TradingSessionsPage({
   useEffect(() => {
     setTrades([]);
     setBalanceHistory([]);
+    setTradesLoaded(false);
+    setBalanceLoaded(false);
     setTradesError(undefined);
     setBalanceError(undefined);
     setTradesLoading(Boolean(selectedId));
@@ -126,6 +134,8 @@ export function TradingSessionsPage({
       selectedId,
       (items) => {
         setTrades(items);
+        setTradesError(undefined);
+        setTradesLoaded(true);
         setTradesLoading(false);
       },
       (cause) => {
@@ -141,6 +151,8 @@ export function TradingSessionsPage({
       selectedId,
       (items) => {
         setBalanceHistory(items);
+        setBalanceError(undefined);
+        setBalanceLoaded(true);
         setBalanceLoading(false);
       },
       (cause) => {
@@ -270,8 +282,14 @@ export function TradingSessionsPage({
           {error}
         </p>
       )}
+      {selectedId && detailError && retainDetails && (
+        <p className="form-error" role="alert">
+          Не удалось обновить историю. Показаны ранее загруженные данные.{' '}
+          {detailError}
+        </p>
+      )}
       {selectedId ? (
-        detailError ? (
+        detailError && !retainDetails ? (
           <div className="sessions-state" role="alert">
             {detailError}
           </div>
@@ -302,6 +320,14 @@ export function TradingSessionsPage({
                 balanceHistory={balanceHistory}
                 characteristics={characteristics}
                 onDeleteTrade={onDeleteTrade}
+                onEditTrade={(trade, values, details) =>
+                  tradingHistory.updateClosedTradeReview(
+                    trade.sessionId,
+                    trade.id,
+                    values,
+                    details,
+                  )
+                }
               />
             </TabsContent>
             <TabsContent value="summary" className="session-tab-content">

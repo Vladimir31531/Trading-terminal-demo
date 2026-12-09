@@ -10,9 +10,11 @@ import type { SimulationEngine } from '../application/simulation-engine';
 import type { TradingEngine } from '../application/trading-engine';
 import {
   type TradeCharacteristic,
+  validateTradeCharacteristicEdits,
   validateTradeCharacteristicSelections,
 } from '../domain/trade-characteristics';
 import type {
+  ClosedTrade,
   PendingTradeReview,
   TradePhoto,
   TradeReviewDetails,
@@ -145,7 +147,7 @@ export function TradeReviewDialog({ engine, simulation }: Props) {
     return (
       <TradeReviewForm
         key={review.trade.id}
-        review={review}
+        trade={review.trade}
         characteristics={characteristics}
         canContinue={canContinue}
         remaining={reviews.length}
@@ -187,49 +189,61 @@ export function TradeReviewDialog({ engine, simulation }: Props) {
 }
 
 export function TradeReviewForm({
-  review,
+  trade,
   characteristics,
-  canContinue,
+  canContinue = false,
   remaining = 1,
-  loading,
+  loading = false,
   loadError,
   onRetry,
   onSave,
+  onCancel,
 }: {
-  review: PendingTradeReview;
+  trade: ClosedTrade;
   characteristics: readonly TradeCharacteristic[];
-  canContinue: boolean;
+  canContinue?: boolean;
   remaining?: number;
-  loading: boolean;
+  loading?: boolean;
   loadError?: string;
   onRetry?: () => void;
   onSave: (
     values: Record<string, string>,
     details: TradeReviewDetails,
   ) => Promise<void>;
+  onCancel?: () => void;
 }) {
-  const [values, setValues] = useState<Record<string, string>>({});
-  const [hesitated, setHesitated] = useState(review.trade.hesitated ?? false);
-  const [comment, setComment] = useState(review.trade.comment ?? '');
-  const [photo, setPhoto] = useState<TradePhoto | undefined>(
-    review.trade.photo,
+  const editing = onCancel !== undefined;
+  const [values, setValues] = useState<Record<string, string>>(() => ({
+    ...trade.characteristics,
+  }));
+  const [hesitated, setHesitated] = useState<boolean | undefined>(
+    trade.hesitated ?? (editing ? undefined : false),
   );
+  const [comment, setComment] = useState(trade.comment ?? '');
+  const [photo, setPhoto] = useState<TradePhoto | undefined>(trade.photo);
   const [photoError, setPhotoError] = useState<string>();
   const photoInput = useRef<HTMLInputElement>(null);
   const [minimized, setMinimized] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const { trade } = review;
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     if (busy || loading || loadError || photoError) return;
     setError(undefined);
     try {
-      const selected = Object.fromEntries(
-        characteristics.map((item) => [item.id, values[item.id] ?? '']),
-      );
-      validateTradeCharacteristicSelections(characteristics, selected);
+      const selected = editing
+        ? { ...values }
+        : Object.fromEntries(
+            characteristics.map((item) => [item.id, values[item.id] ?? '']),
+          );
+      if (editing)
+        validateTradeCharacteristicEdits(
+          characteristics,
+          selected,
+          trade.characteristics ?? {},
+        );
+      else validateTradeCharacteristicSelections(characteristics, selected);
       setBusy(true);
       await onSave(selected, {
         hesitated,
@@ -249,36 +263,59 @@ export function TradeReviewForm({
 
   return (
     <>
-      <Dialog open={!minimized}>
+      <Dialog
+        open={!minimized}
+        onOpenChange={(open) => {
+          if (!open && !busy) onCancel?.();
+        }}
+      >
         <DialogContent
-          showCloseButton={false}
+          showCloseButton={editing && !busy}
           className="max-h-[calc(100dvh-2rem)] overflow-y-auto bg-white"
-          onEscapeKeyDown={(event) => event.preventDefault()}
-          onPointerDownOutside={(event) => event.preventDefault()}
-          onInteractOutside={(event) => event.preventDefault()}
+          onEscapeKeyDown={(event) => {
+            if (!editing || busy) event.preventDefault();
+          }}
+          onPointerDownOutside={(event) => {
+            if (!editing || busy) event.preventDefault();
+          }}
+          onInteractOutside={(event) => {
+            if (!editing || busy) event.preventDefault();
+          }}
         >
           <DialogHeader className="pr-8">
-            <DialogTitle>Характеристики закрытой сделки</DialogTitle>
+            <DialogTitle>
+              {editing
+                ? 'Редактирование сделки'
+                : 'Характеристики закрытой сделки'}
+            </DialogTitle>
             <DialogDescription>
-              {canContinue
-                ? 'Симуляция на паузе.'
-                : 'Цена и результат сделки зафиксированы.'}{' '}
-              Заполните характеристики перед записью сделки в историю.
-              {remaining > 1 && ` Осталось сделок: ${remaining}.`}
+              {editing ? (
+                'Измените характеристики, комментарий или фото. Данные исполнения сделки зафиксированы.'
+              ) : (
+                <>
+                  {canContinue
+                    ? 'Симуляция на паузе.'
+                    : 'Цена и результат сделки зафиксированы.'}{' '}
+                  Заполните характеристики перед записью сделки в историю.
+                  {remaining > 1 && ` Осталось сделок: ${remaining}.`}
+                </>
+              )}
             </DialogDescription>
           </DialogHeader>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            className="absolute top-3 right-3"
-            aria-label="Свернуть окно"
-            title="Свернуть окно и посмотреть график"
-            disabled={busy}
-            onClick={() => setMinimized(true)}
-          >
-            <Minus className="size-4" />
-          </Button>
+          {!editing && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              className="absolute top-3 right-3"
+              aria-label="Свернуть окно"
+              title="Свернуть окно и посмотреть график"
+              disabled={busy}
+              onClick={() => setMinimized(true)}
+            >
+              <Minus className="size-4" />
+            </Button>
+          )}
           {loadError && (
             <div className="grid gap-2">
               <p className="form-error" role="alert">
@@ -325,11 +362,11 @@ export function TradeReviewForm({
                     id={`trade-characteristic-${item.id}`}
                     className="min-w-64 max-w-full bg-white"
                     value={
-                      item.values.includes(values[item.id])
-                        ? values[item.id]
+                      editing || item.values.includes(values[item.id])
+                        ? (values[item.id] ?? '')
                         : ''
                     }
-                    required
+                    required={!editing}
                     disabled={busy}
                     onChange={(event) =>
                       setValues((current) => ({
@@ -339,8 +376,17 @@ export function TradeReviewForm({
                     }
                   >
                     <NativeSelectOption value="">
-                      Выберите значение
+                      {editing ? '- (без значения)' : 'Выберите значение'}
                     </NativeSelectOption>
+                    {editing &&
+                      trade.characteristics?.[item.id] &&
+                      !item.values.includes(trade.characteristics[item.id]) && (
+                        <NativeSelectOption
+                          value={trade.characteristics[item.id]}
+                        >
+                          {trade.characteristics[item.id]} (из истории)
+                        </NativeSelectOption>
+                      )}
                     {item.values.map((value) => (
                       <NativeSelectOption key={value} value={value}>
                         {value}
@@ -351,15 +397,15 @@ export function TradeReviewForm({
               ))
             ) : (
               <p className="text-sm text-muted-foreground">
-                Характеристики пока не созданы. Их можно добавить в разделе
-                «Торговые сессии» → «Характеристики сделок». Эта сделка
-                сохранится без характеристик.
+                {editing
+                  ? 'В справочнике нет характеристик. Прежние значения сделки сохранятся.'
+                  : 'Характеристики пока не созданы. Их можно добавить в разделе «Торговые сессии» → «Характеристики сделок». Эта сделка сохранится без характеристик.'}
               </p>
             )}
             <div className="flex items-center gap-2">
               <Checkbox
                 id="trade-review-hesitated"
-                checked={hesitated}
+                checked={hesitated ?? false}
                 disabled={busy}
                 onCheckedChange={(checked) => setHesitated(checked === true)}
               />
@@ -472,6 +518,16 @@ export function TradeReviewForm({
               </p>
             )}
             <DialogFooter>
+              {editing && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={onCancel}
+                >
+                  Отмена
+                </Button>
+              )}
               <Button
                 type="submit"
                 disabled={
@@ -479,10 +535,14 @@ export function TradeReviewForm({
                 }
               >
                 {busy && <LoaderCircle className="size-4 animate-spin" />}
-                {busy ? 'Сохраняем…' : 'Сохранить в историю'}
+                {busy
+                  ? 'Сохраняем…'
+                  : editing
+                    ? 'Сохранить изменения'
+                    : 'Сохранить в историю'}
               </Button>
             </DialogFooter>
-            {canContinue && (
+            {!editing && canContinue && (
               <p className="text-xs text-muted-foreground">
                 После сохранения симуляция останется на паузе. Продолжить —
                 кнопка ▶ или пробел.
@@ -491,7 +551,7 @@ export function TradeReviewForm({
           </form>
         </DialogContent>
       </Dialog>
-      {minimized && (
+      {!editing && minimized && (
         <aside
           className="fixed right-4 bottom-4 z-40 grid max-w-[calc(100vw-2rem)] gap-2 rounded-lg border bg-white p-3 shadow-lg"
           aria-label="Ожидает заполнения закрытая сделка"

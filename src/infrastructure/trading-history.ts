@@ -8,6 +8,7 @@ import type {
   ClosedTrade,
   PendingTradeReview,
   TradePhoto,
+  TradeReviewDetails,
   TradingSession,
   TradingSessionSummary,
 } from '../domain/trading';
@@ -182,12 +183,13 @@ async function mutate<T = void>(
 export async function uploadCloudPhoto(
   tradeId: string,
   photo: TradePhoto,
+  draftUploadId?: string,
 ): Promise<TradePhoto> {
   if (!photo.blob) return photo;
   const blob = photo.blob;
   if (!blob.size) throw new Error('Файл фото пуст.');
   const parts = Math.ceil(blob.size / PHOTO_PART_BYTES);
-  const uploadId = crypto.randomUUID();
+  const uploadId = draftUploadId ?? crypto.randomUUID();
   const path = `/api/history/photos/${encodeURIComponent(tradeId)}`;
   for (let part = 0; part < parts; part++) {
     const query = new URLSearchParams({
@@ -197,6 +199,7 @@ export async function uploadCloudPhoto(
       type: blob.type || 'image/png',
       uploadId,
     });
+    if (draftUploadId) query.set('draft', '1');
     await apiRequest(`${path}?${query}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/octet-stream' },
@@ -288,6 +291,53 @@ export const tradingHistory = {
       ? { ...value, photo: await uploadCloudPhoto(value.id, value.photo) }
       : value;
     await mutate('saveClosedTrade', trade, entry);
+  },
+  async updateClosedTradeReview(
+    sessionId: string,
+    tradeId: string,
+    selections: Record<string, string>,
+    details: TradeReviewDetails,
+  ): Promise<void> {
+    if (!isCloudMode())
+      return (await localHistory()).updateClosedTradeReview(
+        sessionId,
+        tradeId,
+        selections,
+        details,
+      );
+    const draftUploadId = details.photo?.blob ? crypto.randomUUID() : undefined;
+    try {
+      if (draftUploadId && details.photo)
+        await uploadCloudPhoto(tradeId, details.photo, draftUploadId);
+      await mutate('updateClosedTradeReview', sessionId, tradeId, selections, {
+        hesitated: details.hesitated,
+        comment: details.comment ?? '',
+        photo: draftUploadId
+          ? { mode: 'replace', uploadId: draftUploadId }
+          : { mode: details.photo ? 'keep' : 'remove' },
+      });
+    } catch (cause) {
+      if (draftUploadId) {
+        const query = new URLSearchParams({
+          draft: '1',
+          uploadId: draftUploadId,
+        });
+        try {
+          await apiRequest(
+            `/api/history/photos/${encodeURIComponent(tradeId)}?${query}`,
+            {
+              method: 'DELETE',
+            },
+          );
+        } catch (cleanupError) {
+          console.warn(
+            'Не удалось удалить временную загрузку фото.',
+            cleanupError instanceof Error ? cleanupError.name : 'UnknownError',
+          );
+        }
+      }
+      throw cause;
+    }
   },
   async deleteClosedTrade(
     sessionId: string,

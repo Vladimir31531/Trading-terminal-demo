@@ -41,3 +41,26 @@ export function validateTradeCharacteristicSelections(
       'Список характеристик изменился. Проверьте выбранные значения.',
     );
 }
+
+/** Historical choices can stay unchanged; editing never invents new choices. */
+export function validateTradeCharacteristicEdits(
+  characteristics: readonly TradeCharacteristic[],
+  selections: Readonly<Record<string, string>>,
+  previousSelections: Readonly<Record<string, string>>,
+): void {
+  for (const [id, value] of Object.entries(selections)) {
+    const characteristic = characteristics.find((item) => item.id === id);
+    if (value === '' && characteristic) continue;
+    if (
+      Object.hasOwn(previousSelections, id) &&
+      previousSelections[id] === value
+    )
+      continue;
+    if (!characteristic?.values.includes(value))
+      throw new Error(
+        characteristic
+          ? `Выберите значение характеристики «${characteristic.name}» из списка.`
+          : 'Список характеристик изменился. Сохраните старое значение или выберите актуальную характеристику.',
+      );
+  }
+}
