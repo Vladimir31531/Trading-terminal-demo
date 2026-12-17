@@ -1,6 +1,10 @@
 import type { SQL } from 'bun';
 import { TIMEFRAMES } from '../../src/domain/market';
-import type { SavedSimulation } from '../../src/domain/saved-simulation';
+import type {
+  SavedSimulation,
+  SessionRecovery,
+} from '../../src/domain/saved-simulation';
+import { buildRecoveredSimulation } from '../../src/domain/session-recovery';
 import { validateSimulationSettings } from '../../src/domain/simulation';
 import {
   normalizeTradeCharacteristic,
@@ -19,6 +23,7 @@ import type {
   TradingSession,
 } from '../../src/domain/trading';
 import { HttpError } from '../http-error';
+import { PostgresMarketStore } from './market-store';
 
 const PHOTO_PART_BYTES = 750 * 1024;
 const JSON_BYTES = 3 * 1024 * 1024;
@@ -510,6 +515,95 @@ export class PostgresTradingStore {
       Row<SavedSimulation>[]
     >`SELECT payload FROM terminal_checkpoints WHERE owner_id = ${this.ownerId} AND session_id = ${id(sessionId)}`;
     return rows[0]?.payload;
+  }
+
+  private async recovery(tx: SQL, sessionId: string): Promise<SessionRecovery> {
+    const session = await this.lockedSession(tx, sessionId);
+    if (session.endedAt !== undefined)
+      throw new HttpError(409, 'Торговая сессия уже завершена.');
+    const existing = await tx<
+      Row<SavedSimulation>[]
+    >`SELECT payload FROM terminal_checkpoints WHERE owner_id=${this.ownerId} AND session_id=${sessionId}`;
+    if (existing[0])
+      return {
+        saved: existing[0].payload,
+        source: 'checkpoint',
+        tradeCount: session.tradeCount,
+      };
+    const pending = await tx<
+      { id: string }[]
+    >`SELECT id FROM terminal_reviews WHERE owner_id=${this.ownerId} AND session_id=${sessionId} LIMIT 1`;
+    if (pending.length)
+      throw new HttpError(
+        409,
+        'Сначала заполните характеристики ожидающих сделок.',
+      );
+    const market = new PostgresMarketStore(tx, this.ownerId);
+    let instrument: Awaited<ReturnType<PostgresMarketStore['getInstrument']>>;
+    try {
+      instrument = await market.getInstrument(session.instrumentId, true);
+    } catch (cause) {
+      if (cause instanceof HttpError && cause.status === 404)
+        throw new HttpError(409, 'Инструмент удалён или его CSV был заменён.');
+      throw cause;
+    }
+    const trades = await tx<
+      Row<ClosedTrade>[]
+    >`SELECT payload - 'photo' - 'characteristics' - 'hesitated' - 'comment' AS payload FROM terminal_trades WHERE owner_id=${this.ownerId} AND session_id=${sessionId} ORDER BY ticket,id`;
+    const balances = await tx<
+      Row<BalanceHistoryEntry>[]
+    >`SELECT payload FROM terminal_balances WHERE owner_id=${this.ownerId} AND session_id=${sessionId} ORDER BY sequence,id`;
+    const preferences = await tx<
+      { value: string | null }[]
+    >`SELECT point_values->>${session.instrumentId} AS value FROM terminal_preferences WHERE owner_id=${this.ownerId}`;
+    try {
+      const saved = buildRecoveredSimulation({
+        session,
+        instrument,
+        trades: trades.map(({ payload }) => payload),
+        balanceHistory: balances.map(({ payload }) => payload),
+        pointValuePer001: Number(preferences[0]?.value),
+        savedAt: Date.now(),
+      });
+      checkpointValue(saved);
+      return { saved, source: 'history', tradeCount: trades.length };
+    } catch (cause) {
+      if (cause instanceof Error) throw new HttpError(409, cause.message);
+      throw cause;
+    }
+  }
+
+  async previewRecovery(sessionId: string): Promise<SessionRecovery> {
+    id(sessionId);
+    return this.sql.begin((tx) => this.recovery(tx, sessionId));
+  }
+
+  async recoverSession(
+    sessionId: string,
+    expected: { time: number; balance: number; tradeCount: number },
+  ): Promise<SessionRecovery> {
+    id(sessionId);
+    const state = object(expected);
+    check(
+      finite(state.time) && finite(state.balance) && integer(state.tradeCount),
+      'Обновите предварительный просмотр восстановления.',
+    );
+    return this.sql.begin(async (tx) => {
+      const recovery = await this.recovery(tx, sessionId);
+      if (recovery.source === 'checkpoint') return recovery;
+      if (
+        recovery.saved.replay.time !== state.time ||
+        recovery.saved.trading.snapshot.balance !== state.balance ||
+        recovery.tradeCount !== state.tradeCount
+      )
+        throw new HttpError(
+          409,
+          'История сессии изменилась. Откройте восстановление заново.',
+        );
+      const saved = recovery.saved;
+      await tx`INSERT INTO terminal_checkpoints (owner_id,session_id,saved_at,payload) VALUES (${this.ownerId},${sessionId},${saved.savedAt},${saved}::jsonb)`;
+      return recovery;
+    });
   }
 
   async list(
@@ -1563,6 +1657,12 @@ export async function handleHistory(
           id(url.searchParams.get('id') ?? url.searchParams.get('sessionId')),
         ),
       );
+    if (resource === 'recovery')
+      return json(
+        await store.previewRecovery(
+          id(url.searchParams.get('id') ?? url.searchParams.get('sessionId')),
+        ),
+      );
     return json(
       await store.list(
         resource,
@@ -1621,6 +1721,13 @@ export async function handleHistory(
     case 'saveSimulation':
       await store.saveSimulation(args[0] as SavedSimulation);
       break;
+    case 'recoverSession':
+      return json(
+        await store.recoverSession(
+          id(args[0]),
+          args[1] as Parameters<PostgresTradingStore['recoverSession']>[1],
+        ),
+      );
     case 'claimSavedSimulation':
       await store.claimSavedSimulation(id(args[0]), args[1] as number);
       break;

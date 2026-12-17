@@ -1,6 +1,7 @@
 import type {
   SavedSimulation,
   SavedSimulationSummary,
+  SessionRecovery,
 } from '../domain/saved-simulation';
 import type { TradeCharacteristic } from '../domain/trade-characteristics';
 import type {
@@ -280,6 +281,29 @@ export const tradingHistory = {
     if (!isCloudMode())
       return (await localHistory()).claimSavedSimulation(id, savedAt);
     await mutate('claimSavedSimulation', id, savedAt);
+  },
+  async previewRecovery(sessionId: string): Promise<SessionRecovery> {
+    if (!isCloudMode())
+      throw new Error(
+        'Восстановление по истории доступно в облачном терминале.',
+      );
+    return getJson<SessionRecovery>(
+      `/api/history?resource=recovery&id=${encodeURIComponent(sessionId)}`,
+    );
+  },
+  async recoverSession(
+    sessionId: string,
+    preview: SessionRecovery,
+  ): Promise<SessionRecovery> {
+    if (!isCloudMode())
+      throw new Error(
+        'Восстановление по истории доступно в облачном терминале.',
+      );
+    return mutate<SessionRecovery>('recoverSession', sessionId, {
+      time: preview.saved.replay.time,
+      balance: preview.saved.trading.snapshot.balance,
+      tradeCount: preview.tradeCount,
+    });
   },
   async saveClosedTrade(
     value: ClosedTrade,

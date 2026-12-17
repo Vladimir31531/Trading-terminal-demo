@@ -22,3 +22,10 @@ export interface SavedSimulation {
   drawings?: string;
   savedAt: number;
 }
+
+/** An existing checkpoint, or an explicit flat recovery from persisted history. */
+export interface SessionRecovery {
+  saved: SavedSimulation;
+  source: 'history' | 'checkpoint';
+  tradeCount: number;
+}

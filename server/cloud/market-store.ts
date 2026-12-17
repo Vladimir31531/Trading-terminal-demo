@@ -163,6 +163,13 @@ export class PostgresMarketStore {
     `;
   }
 
+  async getInstrument(id: string, lock = false): Promise<Instrument> {
+    if (lock)
+      await this
+        .sql`SELECT id FROM market_instruments WHERE owner_id=${this.ownerId} AND id=${id} FOR SHARE`;
+    return this.instrument(id);
+  }
+
   private async instrument(id: string, sql = this.sql): Promise<Instrument> {
     const [instrument] = await sql<Instrument[]>`
       SELECT i.id, i.ticker, i.dataset_id AS "datasetId", d.file_name AS "fileName",

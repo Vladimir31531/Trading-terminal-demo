@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { SQL } from 'bun';
+import { PostgresMarketStore } from '../server/cloud/market-store';
 import {
   handleHistory,
   PostgresTradingStore,
@@ -412,6 +413,105 @@ integration('cloud trading history PostgreSQL transactions', () => {
     owners.push(owner);
     return { owner, store: new PostgresTradingStore(sql, owner) };
   }
+  async function recoveryMarket(owner: string, rows = 101) {
+    const market = new PostgresMarketStore(sql, owner);
+    const job = await market.beginImport({
+      id: session.instrumentId,
+      datasetId: session.datasetId,
+      ticker: session.ticker,
+      fileName: 'recovery.csv',
+      fileSize: 1024,
+      pointSize: 0.1,
+    });
+    await market.appendImport(
+      job.id,
+      0,
+      Array.from({ length: rows }, (_, index) => ({
+        time: 100 + index,
+        open: 4000,
+        high: 4001,
+        low: 3999,
+        close: 4000.5,
+      })),
+    );
+    const instrument = await market.finishImport(job.id);
+    return { market, instrument };
+  }
+  async function recoveryFixture(changes: Partial<TradingSession> = {}) {
+    const { owner, store } = client();
+    const { market, instrument } = await recoveryMarket(owner);
+    const recordedSession = {
+      ...session,
+      tradeCount: 2,
+      totalProfit: 20,
+      balance: 1020,
+      ...changes,
+    };
+    const laterClose = {
+      ...review(3, 10).trade,
+      openedAt: 110,
+      closedAt: 150,
+    };
+    const earlierClose = {
+      ...review(8, 10).trade,
+      openedAt: 120,
+      closedAt: 140,
+    };
+    const trades = [laterClose, earlierClose];
+    const balances: BalanceHistoryEntry[] = [
+      {
+        id: 'recovery-initial',
+        sessionId: session.id,
+        sequence: 0,
+        time: 100,
+        kind: 'initial',
+        change: 1000,
+        balance: 1000,
+      },
+      {
+        id: 'recovery-earlier',
+        sessionId: session.id,
+        sequence: 4,
+        time: 140,
+        kind: 'trade',
+        change: 10,
+        balance: 1010,
+        tradeId: earlierClose.id,
+      },
+      {
+        id: 'recovery-later',
+        sessionId: session.id,
+        sequence: 9,
+        time: 150,
+        kind: 'trade',
+        change: 10,
+        balance: 1020,
+        tradeId: laterClose.id,
+      },
+    ];
+    await store.importLegacy({ table: 'sessions', records: [recordedSession] });
+    await store.importLegacy({ table: 'trades', records: trades });
+    await store.importLegacy({ table: 'balanceHistory', records: balances });
+    return {
+      owner,
+      store,
+      market,
+      instrument,
+      recordedSession,
+      trades,
+      balances,
+    };
+  }
+  function recoveryExpected(recovery: {
+    saved: SavedSimulation;
+    tradeCount: number;
+  }) {
+    return {
+      time: recovery.saved.replay.time,
+      balance: recovery.saved.trading.snapshot.balance,
+      tradeCount: recovery.tradeCount,
+    };
+  }
   async function uploadReviewPhoto(
     owner: string,
     tradeId: string,
@@ -450,27 +550,316 @@ integration('cloud trading history PostgreSQL transactions', () => {
   }
   beforeAll(async () => {
     sql = new SQL(process.env.CLOUD_TEST_DATABASE_URL as string, { max: 4 });
-    await sql.unsafe(
-      await Bun.file(
-        new URL('../server/cloud/migrations/001-history.sql', import.meta.url),
-      ).text(),
-    );
-    await sql.unsafe(
-      await Bun.file(
-        new URL(
-          '../server/cloud/migrations/004-review-photo-parts.sql',
-          import.meta.url,
-        ),
-      ).text(),
-    );
+    for (const name of [
+      '001-history.sql',
+      '002-market.sql',
+      '003-preferences.sql',
+      '004-review-photo-parts.sql',
+    ])
+      await sql.unsafe(
+        await Bun.file(
+          new URL(`../server/cloud/migrations/${name}`, import.meta.url),
+        ).text(),
+      );
   });
   afterAll(async () => {
     if (!sql) return;
     for (const owner of owners) {
       await sql`DELETE FROM terminal_sessions WHERE owner_id=${owner}`;
       await sql`DELETE FROM terminal_characteristics WHERE owner_id=${owner}`;
+      await sql`DELETE FROM terminal_preferences WHERE owner_id=${owner}`;
+      await sql`DELETE FROM market_instruments WHERE owner_id=${owner}`;
+      await sql`DELETE FROM market_datasets WHERE owner_id=${owner}`;
     }
     await sql.close();
+  });
+
+  test('previews recovery from the last persisted close without writing a checkpoint or history', async () => {
+    const { owner, store, instrument, recordedSession, trades, balances } =
+      await recoveryFixture();
+    const response = await handleHistory(
+      new Request(
+        `https://terminal.example/api/history?resource=recovery&id=${session.id}`,
+      ),
+      sql,
+      owner,
+    );
+    expect(response.status).toBe(200);
+    const preview = (await response.json()) as Awaited<
+      ReturnType<PostgresTradingStore['previewRecovery']>
+    >;
+    expect(preview).toMatchObject({
+      source: 'history',
+      tradeCount: 2,
+      saved: {
+        sessionId: session.id,
+        instrument,
+        settings: { startTime: 100, endTime: 200 },
+        replay: { time: 150, delivered: true, budget: 0 },
+        trading: {
+          snapshot: {
+            sessionId: session.id,
+            currentTime: 150,
+            balance: 1020,
+            orders: [],
+            finished: false,
+          },
+          nextTicket: 9,
+          balanceSequence: 9,
+        },
+      },
+    });
+    expect(preview.saved.trading.snapshot.currentPrice).toBeUndefined();
+    expect(preview.saved.trading.snapshot.markers).toHaveLength(4);
+    expect(preview.saved.trading.snapshot.markers).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          orderId: 'order-3',
+          phase: 'close',
+          time: 150,
+          price: 4001,
+        }),
+        expect.objectContaining({
+          orderId: 'order-8',
+          phase: 'open',
+          time: 120,
+          price: 4000,
+        }),
+      ]),
+    );
+    expect(await store.getSavedSimulation(session.id)).toBeUndefined();
+    expect(await store.getSession(session.id)).toEqual(recordedSession);
+    expect((await store.list('trades', session.id, null)).items).toEqual(
+      trades,
+    );
+    expect((await store.list('balance', session.id, null)).items).toEqual(
+      balances,
+    );
+  });
+
+  test('confirms a preview through HTTP and persists only its recovery checkpoint', async () => {
+    const { owner, store, recordedSession, trades, balances } =
+      await recoveryFixture();
+    const preview = await store.previewRecovery(session.id);
+    const response = await handleHistory(
+      post('recoverSession', [session.id, recoveryExpected(preview)]),
+      sql,
+      owner,
+    );
+    expect(response.status).toBe(200);
+    const recovered = (await response.json()) as typeof preview;
+    expect(recovered).toMatchObject({ source: 'history', tradeCount: 2 });
+    expect(recovered.saved.replay.time).toBe(150);
+    expect(recovered.saved.trading.snapshot.balance).toBe(1020);
+    expect(await store.getSavedSimulation(session.id)).toEqual(recovered.saved);
+    expect(await store.getSession(session.id)).toEqual(recordedSession);
+    expect((await store.list('trades', session.id, null)).items).toEqual(
+      trades,
+    );
+    expect((await store.list('balance', session.id, null)).items).toEqual(
+      balances,
+    );
+    const retry = await store.recoverSession(
+      session.id,
+      recoveryExpected(preview),
+    );
+    expect(retry.source).toBe('checkpoint');
+    expect(retry.saved).toEqual(recovered.saved);
+  });
+
+  test('recovers an empty active session at its undelivered start without inventing trades', async () => {
+    const { owner, store } = client();
+    await recoveryMarket(owner);
+    await store.startSession(session);
+    const preview = await store.previewRecovery(session.id);
+    expect(preview).toMatchObject({
+      source: 'history',
+      tradeCount: 0,
+      saved: {
+        replay: { time: 100, delivered: false, budget: 0 },
+        trading: {
+          snapshot: { balance: 1000, orders: [], markers: [] },
+          nextTicket: 1,
+          balanceSequence: 0,
+        },
+      },
+    });
+    expect(await store.getSavedSimulation(session.id)).toBeUndefined();
+    const recovered = await store.recoverSession(
+      session.id,
+      recoveryExpected(preview),
+    );
+    expect(await store.getSavedSimulation(session.id)).toEqual(recovered.saved);
+    expect((await store.list('trades', session.id, null)).items).toEqual([]);
+    expect((await store.list('balance', session.id, null)).items).toHaveLength(
+      1,
+    );
+  });
+
+  test('refuses recovery when the CSV has no playable time interval', async () => {
+    const { owner, store } = client();
+    await recoveryMarket(owner, 1);
+    await store.startSession(session);
+    for (const operation of [
+      () => store.previewRecovery(session.id),
+      () =>
+        store.recoverSession(session.id, {
+          time: 100,
+          balance: 1000,
+          tradeCount: 0,
+        }),
+    ])
+      expect(await rejected(operation())).toMatchObject({ status: 409 });
+    expect(await store.getSavedSimulation(session.id)).toBeUndefined();
+    expect(await store.getSession(session.id)).toEqual(session);
+  });
+
+  test('preserves an existing checkpoint instead of replacing it with recovered history', async () => {
+    const { store, instrument } = await recoveryFixture();
+    const saved = checkpoint(1020);
+    saved.instrument = instrument;
+    saved.settings = { startTime: 100, endTime: 200, speed: 7 };
+    saved.replay = { time: 160, speed: 7, delivered: true, budget: 0.5 };
+    saved.trading.snapshot.currentTime = 160;
+    saved.trading.pointValuePer001 = 2.5;
+    saved.trading.nextTicket = 14;
+    saved.trading.balanceSequence = 9;
+    saved.timeframe = '15m';
+    saved.tradeVolume = '0.07';
+    await store.saveSimulation(saved);
+    const preview = await store.previewRecovery(session.id);
+    expect(preview).toEqual({
+      source: 'checkpoint',
+      tradeCount: 2,
+      saved,
+    });
+    const recovered = await store.recoverSession(
+      session.id,
+      recoveryExpected(preview),
+    );
+    expect(recovered).toEqual(preview);
+    expect(await store.getSavedSimulation(session.id)).toEqual(saved);
+  });
+
+  test('rejects a stale preview after another execution is confirmed without creating a checkpoint', async () => {
+    const { store } = await recoveryFixture();
+    const preview = await store.previewRecovery(session.id);
+    const pending = review(12, 5);
+    pending.trade.openedAt = 155;
+    pending.trade.closedAt = 160;
+    pending.balanceEntry.sequence = 10;
+    pending.balanceEntry.time = 160;
+    pending.balanceEntry.balance = 1025;
+    await store.stageClosedTrade(pending);
+    await store.saveClosedTrade(pending.trade, pending.balanceEntry);
+    const latestSession = await store.getSession(session.id);
+    const latestTrades = await store.list('trades', session.id, null);
+    const latestBalances = await store.list('balance', session.id, null);
+    expect(
+      await rejected(
+        store.recoverSession(session.id, recoveryExpected(preview)),
+      ),
+    ).toMatchObject({ status: 409 });
+    expect(await store.getSavedSimulation(session.id)).toBeUndefined();
+    expect(await store.getSession(session.id)).toEqual(latestSession);
+    expect(await store.list('trades', session.id, null)).toEqual(latestTrades);
+    expect(await store.list('balance', session.id, null)).toEqual(
+      latestBalances,
+    );
+  });
+
+  test('refuses recovery with pending reviews and leaves the pending execution untouched', async () => {
+    const { store } = await recoveryFixture();
+    const preview = await store.previewRecovery(session.id);
+    const pending = review(12, 5);
+    pending.trade.openedAt = 155;
+    pending.trade.closedAt = 160;
+    pending.balanceEntry.sequence = 10;
+    pending.balanceEntry.time = 160;
+    pending.balanceEntry.balance = 1025;
+    await store.stageClosedTrade(pending);
+    for (const operation of [
+      () => store.previewRecovery(session.id),
+      () => store.recoverSession(session.id, recoveryExpected(preview)),
+    ])
+      expect(await rejected(operation())).toMatchObject({ status: 409 });
+    expect((await store.list('reviews', undefined, null)).items).toEqual([
+      pending,
+    ]);
+    expect((await store.getSession(session.id))?.balance).toBe(1020);
+    expect(await store.getSavedSimulation(session.id)).toBeUndefined();
+  });
+
+  test('does not reveal or recover another owner session', async () => {
+    const { store } = await recoveryFixture();
+    const other = client();
+    const preview = await store.previewRecovery(session.id);
+    for (const operation of [
+      () => other.store.previewRecovery(session.id),
+      () => other.store.recoverSession(session.id, recoveryExpected(preview)),
+    ])
+      expect(await rejected(operation())).toMatchObject({ status: 404 });
+    expect(await store.getSavedSimulation(session.id)).toBeUndefined();
+    expect(await other.store.getSavedSimulation(session.id)).toBeUndefined();
+  });
+
+  test('refuses ended sessions and sessions without a known initial balance', async () => {
+    for (const changes of [
+      { endedAt: 200_000 },
+      { initialBalance: undefined },
+    ]) {
+      const { store, recordedSession } = await recoveryFixture(changes);
+      for (const operation of [
+        () => store.previewRecovery(session.id),
+        () =>
+          store.recoverSession(session.id, {
+            time: 150,
+            balance: 1020,
+            tradeCount: 2,
+          }),
+      ])
+        expect(await rejected(operation())).toMatchObject({ status: 409 });
+      expect(await store.getSession(session.id)).toEqual(recordedSession);
+      expect(await store.getSavedSimulation(session.id)).toBeUndefined();
+    }
+  });
+
+  test('refuses a deleted or replaced source CSV without modifying history', async () => {
+    for (const change of ['delete', 'replace'] as const) {
+      const { store, market, recordedSession } = await recoveryFixture();
+      const preview = await store.previewRecovery(session.id);
+      if (change === 'delete')
+        await market.deleteInstrument(session.instrumentId);
+      else {
+        const job = await market.beginImport({
+          instrumentId: session.instrumentId,
+          ticker: session.ticker,
+          fileName: 'replacement.csv',
+          fileSize: 512,
+          pointSize: 0.1,
+        });
+        await market.appendImport(job.id, 0, [
+          { time: 100, open: 4000, high: 4001, low: 3999, close: 4000 },
+          { time: 200, open: 4000, high: 4001, low: 3999, close: 4000 },
+        ]);
+        await market.finishImport(job.id);
+      }
+      for (const operation of [
+        () => store.previewRecovery(session.id),
+        () => store.recoverSession(session.id, recoveryExpected(preview)),
+      ])
+        expect(await rejected(operation())).toMatchObject({ status: 409 });
+      expect(await store.getSession(session.id)).toEqual(recordedSession);
+      expect(await store.getSavedSimulation(session.id)).toBeUndefined();
+    }
+  });
+
+  test('uses the owner point value preference for recovered trading', async () => {
+    const { owner, store } = await recoveryFixture();
+    await sql`INSERT INTO terminal_preferences (owner_id,point_values) VALUES (${owner},${{ gold: '2.75' }}::jsonb)`;
+    const preview = await store.previewRecovery(session.id);
+    expect(preview.saved.trading.pointValuePer001).toBe(2.75);
+    expect(await store.getSavedSimulation(session.id)).toBeUndefined();
   });
 
   test('edits a recorded trade review without changing execution, balances or saved simulation', async () => {

@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import type { SessionRecovery } from '../src/domain/saved-simulation';
+import { buildRecoveredSimulation } from '../src/domain/session-recovery';
 import type { BalanceHistoryEntry, ClosedTrade } from '../src/domain/trading';
 import { setRuntimeConfig } from '../src/infrastructure/cloud-api';
 import { tradingHistory } from '../src/infrastructure/trading-history';
@@ -38,6 +40,98 @@ const balance: BalanceHistoryEntry = {
 };
 
 describe('cloud history transport', () => {
+  const recovery: SessionRecovery = {
+    source: 'history',
+    tradeCount: 1,
+    saved: buildRecoveredSimulation({
+      session: {
+        id: trade.sessionId,
+        instrumentId: trade.instrumentId,
+        datasetId: 'csv',
+        ticker: trade.ticker,
+        startedAt: 1000,
+        simulationStartTime: 1,
+        initialBalance: 1000,
+        balance: 1001,
+        totalProfit: 1,
+        tradeCount: 1,
+      },
+      instrument: {
+        id: trade.instrumentId,
+        datasetId: 'csv',
+        ticker: trade.ticker,
+        fileName: 'gold.csv',
+        fileSize: 100,
+        rowCount: 1000,
+        firstTime: 1,
+        lastTime: 1000,
+        pointSize: 1,
+        createdAt: 1,
+      },
+      trades: [trade],
+      balanceHistory: [balance],
+      savedAt: 1,
+    }),
+  };
+
+  test('previews recovery with a read-only request before any confirmation', async () => {
+    const requests: {
+      path: string;
+      method: string;
+      body: BodyInit | null | undefined;
+    }[] = [];
+    globalThis.fetch = (async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      requests.push({
+        path: String(input),
+        method: init?.method ?? 'GET',
+        body: init?.body,
+      });
+      return Response.json(recovery);
+    }) as unknown as typeof fetch;
+    expect(await tradingHistory.previewRecovery(trade.sessionId)).toEqual(
+      recovery,
+    );
+    expect(requests).toEqual([
+      {
+        path: '/api/history?resource=recovery&id=session',
+        method: 'GET',
+        body: undefined,
+      },
+    ]);
+  });
+
+  test('confirms recovery with only session identity and the previewed history version', async () => {
+    let payload: unknown;
+    globalThis.fetch = (async (
+      _input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      payload = JSON.parse(String(init?.body));
+      return Response.json(recovery);
+    }) as unknown as typeof fetch;
+    expect(
+      await tradingHistory.recoverSession(trade.sessionId, recovery),
+    ).toEqual(recovery);
+    expect(payload).toEqual({
+      action: 'recoverSession',
+      args: [trade.sessionId, { time: 2, balance: 1001, tradeCount: 1 }],
+    });
+  });
+
+  test('retains a server recovery conflict as a visible error', async () => {
+    globalThis.fetch = (async () =>
+      Response.json(
+        { message: 'История сессии изменилась.' },
+        { status: 409 },
+      )) as unknown as typeof fetch;
+    await expect(
+      tradingHistory.recoverSession(trade.sessionId, recovery),
+    ).rejects.toThrow('История сессии изменилась.');
+  });
+
   test('shares a paginated subscription and refreshes after a successful mutation', async () => {
     let state = 1;
     const requests: string[] = [];

@@ -39,6 +39,7 @@ interface Props {
   savedSimulations: readonly SavedSimulationSummary[];
   onResume: (sessionId: string) => Promise<void>;
   resumeDisabled?: boolean;
+  activeSessionId?: string;
   onDeleteTrade?: (trade: ClosedTrade) => Promise<void>;
 }
 
@@ -48,6 +49,7 @@ export function TradingSessionsPage({
   savedSimulations,
   onResume,
   resumeDisabled = false,
+  activeSessionId,
   onDeleteTrade,
 }: Props) {
   const [sessions, setSessions] = useState<TradingSessionSummary[]>([]);
@@ -208,7 +210,7 @@ export function TradingSessionsPage({
       setResumeError(
         cause instanceof Error
           ? cause.message
-          : 'Не удалось продолжить сохранённую симуляцию.',
+          : 'Не удалось продолжить симуляцию.',
       );
     } finally {
       setResumingId(undefined);
@@ -216,24 +218,13 @@ export function TradingSessionsPage({
   }
 
   function resumeButton(session: TradingSessionSummary) {
-    if (session.endedAt !== undefined || !savedBySession.has(session.id))
-      return null;
     return (
-      <Button
-        type="button"
-        size="sm"
-        variant="outline"
-        disabled={resumeDisabled || busy || Boolean(resumingId)}
-        aria-label={`Продолжить сессию ${session.ticker} от ${dateFormat.format(session.startedAt)}`}
-        onClick={() => void resumeSession(session.id)}
-      >
-        {resumingId === session.id ? (
-          <LoaderCircle className="size-3.5 animate-spin" />
-        ) : (
-          <Play className="size-3.5" />
-        )}
-        {resumingId === session.id ? 'Продолжаем…' : 'Продолжить'}
-      </Button>
+      <SessionResumeButton
+        session={session}
+        onResume={resumeSession}
+        busy={resumeDisabled || busy || Boolean(resumingId)}
+        resuming={resumingId === session.id}
+      />
     );
   }
 
@@ -408,9 +399,11 @@ export function TradingSessionsPage({
                           <td>
                             {session.endedAt !== undefined
                               ? dateFormat.format(session.endedAt)
-                              : saved
-                                ? 'Приостановлена'
-                                : 'Активна'}
+                              : session.id === activeSessionId
+                                ? 'Активна'
+                                : saved
+                                  ? 'Приостановлена'
+                                  : 'Не сохранена'}
                             {saved && (
                               <small className="block text-muted-foreground">
                                 {dateFormat.format(saved.replay.time * 1000)}{' '}
@@ -499,6 +492,38 @@ export function TradingSessionsPage({
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+/** Shared by session rows and detail headers; the caller chooses resume or recovery. */
+export function SessionResumeButton({
+  session,
+  onResume,
+  busy = false,
+  resuming = false,
+}: {
+  session: TradingSessionSummary;
+  onResume: (sessionId: string) => Promise<void>;
+  busy?: boolean;
+  resuming?: boolean;
+}) {
+  if (session.endedAt !== undefined) return null;
+  return (
+    <Button
+      type="button"
+      size="sm"
+      variant="outline"
+      disabled={busy || resuming}
+      aria-label={`Продолжить сессию ${session.ticker} от ${dateFormat.format(session.startedAt)}`}
+      onClick={() => void onResume(session.id)}
+    >
+      {resuming ? (
+        <LoaderCircle className="size-3.5 animate-spin" />
+      ) : (
+        <Play className="size-3.5" />
+      )}
+      {resuming ? 'Продолжаем…' : 'Продолжить'}
+    </Button>
   );
 }
 

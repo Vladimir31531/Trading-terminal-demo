@@ -9,6 +9,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Save,
   Trash2,
 } from 'lucide-react';
 import {
@@ -28,13 +29,17 @@ import { InstrumentDialog } from './components/InstrumentDialog';
 import { MarketChart, type MarketChartHandle } from './components/MarketChart';
 import { SimulationControls } from './components/SimulationControls';
 import { SimulationDialog } from './components/SimulationDialog';
+import { SimulationRecoveryDialog } from './components/SimulationRecoveryDialog';
 import { TradeReviewDialog } from './components/TradeReviewDialog';
 import { TradingControls } from './components/TradingControls';
 import { TradingSessionsPage } from './components/TradingSessionsPage';
 import { Button } from './components/ui/button';
 import { useSimulationShortcuts } from './components/use-simulation-shortcuts';
 import { type Instrument, TIMEFRAMES, type Timeframe } from './domain/market';
-import type { SavedSimulationSummary } from './domain/saved-simulation';
+import type {
+  SavedSimulationSummary,
+  SessionRecovery,
+} from './domain/saved-simulation';
 import {
   type SimulationSettings,
   validateSimulationSettings,
@@ -89,6 +94,9 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
   >([]);
   const [sessionBusy, setSessionBusy] = useState(false);
   const [sessionError, setSessionError] = useState<string>();
+  const [sessionNotice, setSessionNotice] = useState<string>();
+  const [recovery, setRecovery] = useState<SessionRecovery>();
+  const [recoveryError, setRecoveryError] = useState<string>();
   const sessionOperation = useRef(false);
   const chart = useRef<MarketChartHandle>(null);
   const [page, setPage] = useState<'chart' | 'sessions'>('chart');
@@ -196,6 +204,7 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
     nextTrading.connect(next);
     simulation?.destroy();
     setSessionError(undefined);
+    setSessionNotice(undefined);
     setDrawingSeed(undefined);
     setSimulationInstrument(selected);
     setTrading(nextTrading);
@@ -219,12 +228,28 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
 
   async function stopSimulation() {
     if (sessionOperation.current) return;
-    simulation?.pause();
-    await trading?.finish(simulation?.getSnapshot().time);
-    if (trading?.getSnapshot().error) return;
-    simulation?.destroy();
-    setSimulation(undefined);
-    setTrading(undefined);
+    sessionOperation.current = true;
+    setSessionBusy(true);
+    setSessionNotice(undefined);
+    try {
+      restoreSpeed();
+      simulation?.pause();
+      await trading?.finish(simulation?.getSnapshot().time);
+      const persistenceError = trading?.getSnapshot().error;
+      if (persistenceError) throw new Error(persistenceError);
+      simulation?.destroy();
+      setSimulation(undefined);
+      setTrading(undefined);
+    } catch (cause) {
+      setSessionError(
+        cause instanceof Error
+          ? cause.message
+          : 'Не удалось завершить симуляцию.',
+      );
+    } finally {
+      sessionOperation.current = false;
+      setSessionBusy(false);
+    }
   }
 
   async function suspendSimulation(): Promise<boolean> {
@@ -241,7 +266,10 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
     try {
       restoreSpeed();
       simulation.pause();
-      if (['finished', 'error'].includes(simulation.getSnapshot().status)) {
+      const finished = ['finished', 'error'].includes(
+        simulation.getSnapshot().status,
+      );
+      if (finished) {
         await trading.finish(simulation.getSnapshot().time);
         const persistenceError = trading.getSnapshot().error;
         if (persistenceError) throw new Error(persistenceError);
@@ -282,6 +310,11 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
       simulation.destroy();
       setSimulation(undefined);
       setTrading(undefined);
+      setSessionNotice(
+        finished
+          ? 'Сессия завершена. История сделок сохранена.'
+          : 'Симуляция сохранена. Её можно продолжить из списка торговых сессий.',
+      );
       return true;
     } catch (cause) {
       setSessionError(
@@ -310,21 +343,81 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
     setPage(nextPage);
   }
 
-  async function resumeSimulation(sessionId: string): Promise<void> {
-    if (sessionOperation.current || simulation)
-      throw new Error('Сначала сохраните или остановите текущую симуляцию.');
+  async function saveFromSidebar(): Promise<void> {
+    if (sessionOperation.current) return;
+    if (simulation) {
+      await suspendSimulation();
+      return;
+    }
+    setPage('sessions');
+    setSessionNotice(
+      'Выберите «Продолжить» у нужной сессии. После её открытия можно сохранить текущее состояние этой кнопкой.',
+    );
+  }
+
+  function continueFromSidebar(): void {
+    if (sessionOperation.current) return;
+    const liveSessionId =
+      trading?.getSnapshot().finished === false
+        ? trading.getSnapshot().sessionId
+        : undefined;
+    const sessionId =
+      liveSessionId ??
+      (page === 'chart' ? savedForInstrument?.sessionId : undefined);
+    if (sessionId) resumeFromHeader(sessionId);
+    else {
+      setPage('sessions');
+      setSessionNotice(
+        'Выберите «Продолжить» в строке нужной торговой сессии.',
+      );
+    }
+  }
+
+  async function resumeSimulation(
+    sessionId: string,
+    confirmedRecovery?: SessionRecovery,
+  ): Promise<void> {
+    if (sessionOperation.current)
+      throw new Error('Дождитесь завершения операции с симуляцией.');
+    if (
+      simulation &&
+      trading?.getSnapshot().sessionId === sessionId &&
+      !trading.getSnapshot().finished
+    ) {
+      simulation.pause();
+      setSelectedId(simulationInstrument?.id);
+      setPage('chart');
+      return;
+    }
+    if (simulation && !(await suspendSimulation()))
+      throw new Error(
+        'Не удалось сохранить текущую симуляцию перед переключением.',
+      );
     sessionOperation.current = true;
     setSessionBusy(true);
     setSessionError(undefined);
     let next: SimulationEngine | undefined;
+    setSessionNotice(undefined);
     try {
-      const [saved, session, items] = await Promise.all([
+      const [stored, session, items] = await Promise.all([
         tradingHistory.getSavedSimulation(sessionId),
         tradingHistory.getSession(sessionId),
         marketRepository.listInstruments(),
       ]);
-      if (!saved || !session || session.endedAt)
-        throw new Error('Сохранённая симуляция больше не доступна.');
+      if (!session || session.endedAt !== undefined)
+        throw new Error('Сессия завершена или больше не доступна.');
+      let saved = stored;
+      if (!saved) {
+        const candidate = confirmedRecovery
+          ? await tradingHistory.recoverSession(sessionId, confirmedRecovery)
+          : await tradingHistory.previewRecovery(sessionId);
+        if (!confirmedRecovery && candidate.source === 'history') {
+          setRecoveryError(undefined);
+          setRecovery(candidate);
+          return;
+        }
+        saved = candidate.saved;
+      }
       const instrument = items.find((item) => item.id === saved.instrument.id);
       if (!instrument || instrument.datasetId !== saved.instrument.datasetId)
         throw new Error(
@@ -370,12 +463,27 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
       setTrading(nextTrading);
       setSimulation(next);
       setPage('chart');
+      setRecovery(undefined);
     } catch (cause) {
       next?.destroy();
       throw cause;
     } finally {
       sessionOperation.current = false;
       setSessionBusy(false);
+    }
+  }
+
+  async function confirmRecovery(): Promise<void> {
+    if (!recovery || sessionOperation.current) return;
+    setRecoveryError(undefined);
+    try {
+      await resumeSimulation(recovery.saved.sessionId, recovery);
+    } catch (cause) {
+      setRecoveryError(
+        cause instanceof Error
+          ? cause.message
+          : 'Не удалось восстановить симуляцию.',
+      );
     }
   }
 
@@ -595,6 +703,33 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
             <History size={15} strokeWidth={1.5} />
             <span>Торговые сессии</span>
           </button>
+          <Button
+            className="mx-4 mb-2 justify-start"
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={sessionBusy}
+            onClick={() => void saveFromSidebar()}
+            title="Сохранить симуляцию с любой страницы"
+          >
+            {sessionBusy ? (
+              <LoaderCircle className="size-4 animate-spin" />
+            ) : (
+              <Save size={15} />
+            )}
+            {sessionBusy ? 'Сохраняем…' : 'Сохранить симуляцию'}
+          </Button>
+          <Button
+            className="mx-4 mb-2 justify-start"
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={sessionBusy}
+            onClick={continueFromSidebar}
+            aria-label="Продолжить торговую сессию"
+          >
+            <Play size={15} /> Продолжить сессию
+          </Button>
           <div className="sidebar-footer">
             {isCloudMode() ? (
               <Database size={15} strokeWidth={1.5} />
@@ -615,14 +750,28 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
           {footerActions}
         </aside>
         <main className="main-panel">
+          {sessionError && (
+            <p className="form-error mx-4 my-2" role="alert">
+              {sessionError}
+            </p>
+          )}
+          {sessionNotice && (
+            <p
+              className="mx-4 my-2 text-sm text-muted-foreground"
+              role="status"
+            >
+              {sessionNotice}
+            </p>
+          )}
           {page === 'sessions' ? (
             <TradingSessionsPage
               onBack={() => void navigate('chart')}
               onBeforeDelete={stopSessionBeforeDelete}
               onDeleteTrade={deleteTrade}
               savedSimulations={savedSimulations}
+              activeSessionId={trading?.getSnapshot().sessionId}
               onResume={resumeSimulation}
-              resumeDisabled={Boolean(simulation) || sessionBusy}
+              resumeDisabled={sessionBusy}
             />
           ) : (
             <>
@@ -710,11 +859,6 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
                   </span>
                 )}
               </div>
-              {sessionError && (
-                <p className="form-error mx-4 my-2" role="alert">
-                  {sessionError}
-                </p>
-              )}
               <div className="chart-content">
                 {loading ? (
                   <div className="center-state">
@@ -824,6 +968,13 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
           )}
         </main>
       </div>
+      <SimulationRecoveryDialog
+        recovery={recovery}
+        busy={sessionBusy}
+        error={recoveryError}
+        onClose={() => setRecovery(undefined)}
+        onConfirm={() => void confirmRecovery()}
+      />
       <TradeReviewDialog engine={trading} simulation={simulation} />
       <InstrumentDialog
         open={dialogOpen}
