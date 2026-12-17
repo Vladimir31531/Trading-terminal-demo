@@ -40,6 +40,161 @@ const balance: BalanceHistoryEntry = {
 };
 
 describe('cloud history transport', () => {
+  test('loads drawings by session identity and distinguishes an empty drawing set from absent data', async () => {
+    const paths: string[] = [];
+    let json: string | undefined = '[{"id":"line-one"}]';
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      paths.push(String(input));
+      return Response.json({ json });
+    }) as unknown as typeof fetch;
+    expect(await tradingHistory.loadSessionDrawings('one & two')).toBe(json);
+    json = '[]';
+    expect(await tradingHistory.loadSessionDrawings('one & two')).toBe('[]');
+    json = undefined;
+    expect(await tradingHistory.loadSessionDrawings('other')).toBeUndefined();
+    expect(paths).toEqual([
+      '/api/history?resource=drawings&id=one%20%26%20two',
+      '/api/history?resource=drawings&id=one%20%26%20two',
+      '/api/history?resource=drawings&id=other',
+    ]);
+  });
+
+  test('serializes edits within a session and loads only after its latest queued save', async () => {
+    let releaseFirst: () => void = () => {};
+    let firstStarted: () => void = () => {};
+    const waiting = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      firstStarted = resolve;
+    });
+    const requests: string[] = [];
+    const stored = new Map<string, string>();
+    globalThis.fetch = (async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      if (init?.method === 'POST') {
+        const { action, args } = JSON.parse(String(init.body));
+        expect(action).toBe('saveSessionDrawings');
+        const [sessionId, json] = args as [string, string];
+        requests.push(`save:${sessionId}:${json}`);
+        if (sessionId === 'first' && json === 'old') {
+          firstStarted();
+          await waiting;
+        }
+        stored.set(sessionId, json);
+        return Response.json(null);
+      }
+      const sessionId = new URL(
+        String(input),
+        'http://localhost',
+      ).searchParams.get('id') as string;
+      requests.push(`load:${sessionId}`);
+      return Response.json({ json: stored.get(sessionId) });
+    }) as unknown as typeof fetch;
+    const first = tradingHistory.saveSessionDrawings('first', 'old');
+    await started;
+    const second = tradingHistory.saveSessionDrawings('first', 'new');
+    const load = tradingHistory.loadSessionDrawings('first');
+    try {
+      await tradingHistory.saveSessionDrawings('second', 'independent');
+      expect(requests).toEqual(['save:first:old', 'save:second:independent']);
+    } finally {
+      releaseFirst();
+    }
+    await Promise.all([first, second]);
+    expect(await load).toBe('new');
+    expect(requests).toEqual([
+      'save:first:old',
+      'save:second:independent',
+      'save:first:new',
+      'load:first',
+    ]);
+  });
+
+  test('surfaces a failed drawing save to its caller and pending load, then permits a later retry', async () => {
+    let releaseFailed: () => void = () => {};
+    let writeStarted: () => void = () => {};
+    const waiting = new Promise<void>((resolve) => {
+      releaseFailed = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      writeStarted = resolve;
+    });
+    let fail = true;
+    const requests: string[] = [];
+    globalThis.fetch = (async (
+      _input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      requests.push(init?.method ?? 'GET');
+      if (init?.method === 'POST' && fail) {
+        writeStarted();
+        await waiting;
+        return Response.json(
+          { message: 'Рисунки не сохранены.' },
+          { status: 503 },
+        );
+      }
+      return Response.json(init?.method === 'POST' ? null : { json: '[]' });
+    }) as unknown as typeof fetch;
+    const save = tradingHistory.saveSessionDrawings('failed-drawings', 'old');
+    const saveFailure = save.catch((cause: unknown) => cause);
+    await started;
+    const load = tradingHistory.loadSessionDrawings('failed-drawings');
+    const loadFailure = load.catch((cause: unknown) => cause);
+    releaseFailed();
+    for (const cause of await Promise.all([saveFailure, loadFailure]))
+      expect(cause).toMatchObject({ message: 'Рисунки не сохранены.' });
+    expect(requests).toEqual(['POST']);
+    fail = false;
+    await tradingHistory.saveSessionDrawings('failed-drawings', '[]');
+    expect(await tradingHistory.loadSessionDrawings('failed-drawings')).toBe(
+      '[]',
+    );
+    expect(requests).toEqual(['POST', 'POST', 'GET']);
+  });
+
+  test('continues an already queued edit after an earlier save fails', async () => {
+    let releaseFirst: () => void = () => {};
+    let firstStarted: () => void = () => {};
+    const waiting = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      firstStarted = resolve;
+    });
+    const edits: string[] = [];
+    globalThis.fetch = (async (
+      _input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      const { args } = JSON.parse(String(init?.body));
+      edits.push(args[1]);
+      if (args[1] === 'old') {
+        firstStarted();
+        await waiting;
+        return Response.json(
+          { message: 'Первый запрос не сохранён.' },
+          { status: 503 },
+        );
+      }
+      return Response.json(null);
+    }) as unknown as typeof fetch;
+    const first = tradingHistory
+      .saveSessionDrawings('queued-retry', 'old')
+      .catch((cause: unknown) => cause);
+    await started;
+    const later = tradingHistory.saveSessionDrawings('queued-retry', 'new');
+    releaseFirst();
+    expect(await first).toMatchObject({
+      message: 'Первый запрос не сохранён.',
+    });
+    await later;
+    expect(edits).toEqual(['old', 'new']);
+  });
+
   const recovery: SessionRecovery = {
     source: 'history',
     tradeCount: 1,

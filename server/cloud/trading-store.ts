@@ -27,6 +27,7 @@ import { PostgresMarketStore } from './market-store';
 
 const PHOTO_PART_BYTES = 750 * 1024;
 const JSON_BYTES = 3 * 1024 * 1024;
+const DRAWINGS_BYTES = 2 * 1024 * 1024;
 const PAGE_SIZE = 200;
 type Document = Record<string, unknown>;
 type StoredTrade = Omit<ClosedTrade, 'photo'> & {
@@ -93,6 +94,18 @@ function finite(value: unknown): value is number {
 
 function integer(value: unknown): value is number {
   return finite(value) && Number.isSafeInteger(value) && value >= 0;
+}
+
+function drawingsValue(value: unknown): string {
+  check(typeof value === 'string', 'Некорректные данные рисунков.');
+  if (Buffer.byteLength(value) > DRAWINGS_BYTES)
+    throw new HttpError(413, 'Данные рисунков превышают 2 МиБ.');
+  try {
+    if (!Array.isArray(JSON.parse(value))) throw new Error();
+  } catch {
+    throw new HttpError(400, 'Некорректные данные рисунков.');
+  }
+  return value;
 }
 
 function sessionValue(value: unknown, legacy = false): TradingSession {
@@ -511,22 +524,72 @@ export class PostgresTradingStore {
   async getSavedSimulation(
     sessionId: string,
   ): Promise<SavedSimulation | undefined> {
-    const rows = await this.sql<
-      Row<SavedSimulation>[]
-    >`SELECT payload FROM terminal_checkpoints WHERE owner_id = ${this.ownerId} AND session_id = ${id(sessionId)}`;
-    return rows[0]?.payload;
+    const state = await this.sessionDrawingState(this.sql, id(sessionId));
+    if (!state?.checkpoint) return undefined;
+    return state.drawings === null
+      ? state.checkpoint
+      : { ...state.checkpoint, drawings: state.drawings };
+  }
+
+  private async sessionDrawingState(sql: SQL, sessionId: string) {
+    const [state] = await sql<
+      { checkpoint: SavedSimulation | null; drawings: string | null }[]
+    >`
+      SELECT c.payload AS checkpoint,
+        COALESCE(d.json, CASE WHEN jsonb_typeof(s.payload->'drawings')='string' THEN s.payload->>'drawings' END, c.payload->>'drawings') AS drawings
+      FROM terminal_sessions s
+      LEFT JOIN terminal_session_drawings d ON d.owner_id=s.owner_id AND d.session_id=s.id
+      LEFT JOIN terminal_checkpoints c ON c.owner_id=s.owner_id AND c.session_id=s.id
+      WHERE s.owner_id=${this.ownerId} AND s.id=${sessionId}`;
+    return state;
+  }
+
+  private async seedSessionDrawings(
+    sql: SQL,
+    sessionIds: readonly string[],
+  ): Promise<void> {
+    const ids = [...new Set(sessionIds)].sort();
+    if (!ids.length) return;
+    // Use the same session-before-drawings lock order as live autosave.
+    await sql`SELECT id FROM terminal_sessions WHERE owner_id=${this.ownerId} AND id IN ${sql(ids)} ORDER BY id FOR UPDATE`;
+    await sql`
+      INSERT INTO terminal_session_drawings (owner_id,session_id,json)
+      SELECT owner_id,session_id,json FROM (
+        SELECT s.owner_id,s.id AS session_id,
+          COALESCE(CASE WHEN jsonb_typeof(s.payload->'drawings')='string' THEN s.payload->>'drawings' END,c.payload->>'drawings') AS json
+        FROM terminal_sessions s LEFT JOIN terminal_checkpoints c ON c.owner_id=s.owner_id AND c.session_id=s.id
+        WHERE s.owner_id=${this.ownerId} AND s.id IN ${sql(ids)}
+      ) legacy WHERE json IS NOT NULL
+      ON CONFLICT (owner_id,session_id) DO NOTHING`;
+  }
+
+  async loadSessionDrawings(sessionId: string): Promise<string | undefined> {
+    const state = await this.sessionDrawingState(this.sql, id(sessionId));
+    if (!state)
+      throw new HttpError(404, 'Торговая сессия больше не существует.');
+    return state.drawings ?? undefined;
+  }
+
+  async saveSessionDrawings(sessionId: string, value: string): Promise<void> {
+    id(sessionId);
+    const json = drawingsValue(value);
+    await this.sql.begin(async (tx) => {
+      await this.lockedSession(tx, sessionId);
+      await tx`INSERT INTO terminal_session_drawings (owner_id,session_id,json) VALUES (${this.ownerId},${sessionId},${json}) ON CONFLICT (owner_id,session_id) DO UPDATE SET json=EXCLUDED.json`;
+    });
   }
 
   private async recovery(tx: SQL, sessionId: string): Promise<SessionRecovery> {
     const session = await this.lockedSession(tx, sessionId);
     if (session.endedAt !== undefined)
       throw new HttpError(409, 'Торговая сессия уже завершена.');
-    const existing = await tx<
-      Row<SavedSimulation>[]
-    >`SELECT payload FROM terminal_checkpoints WHERE owner_id=${this.ownerId} AND session_id=${sessionId}`;
-    if (existing[0])
+    const drawingState = await this.sessionDrawingState(tx, sessionId);
+    if (drawingState?.checkpoint)
       return {
-        saved: existing[0].payload,
+        saved:
+          drawingState.drawings === null
+            ? drawingState.checkpoint
+            : { ...drawingState.checkpoint, drawings: drawingState.drawings },
         source: 'checkpoint',
         tradeCount: session.tradeCount,
       };
@@ -565,6 +628,11 @@ export class PostgresTradingStore {
         pointValuePer001: Number(preferences[0]?.value),
         savedAt: Date.now(),
       });
+      if (
+        drawingState?.drawings !== null &&
+        drawingState?.drawings !== undefined
+      )
+        saved.drawings = drawingState.drawings;
       checkpointValue(saved);
       return { saved, source: 'history', tradeCount: trades.length };
     } catch (cause) {
@@ -704,6 +772,7 @@ export class PostgresTradingStore {
         simulationEndTime: session.simulationEndTime ?? endedAt / 1000,
       };
       await tx`UPDATE terminal_sessions SET payload = ${updated}::jsonb WHERE owner_id = ${this.ownerId} AND id = ${sessionId}`;
+      await this.seedSessionDrawings(tx, [sessionId]);
       await tx`DELETE FROM terminal_checkpoints WHERE owner_id = ${this.ownerId} AND session_id = ${sessionId}`;
     });
   }
@@ -1020,6 +1089,13 @@ export class PostgresTradingStore {
           409,
           'Баланс или время сессии изменились. Обновите сохранение.',
         );
+      if (saved.drawings === undefined) {
+        const state = await this.sessionDrawingState(tx, session.id);
+        if (state?.drawings !== null && state?.drawings !== undefined)
+          saved.drawings = state.drawings;
+      }
+      if (saved.drawings !== undefined)
+        await tx`INSERT INTO terminal_session_drawings (owner_id,session_id,json) VALUES (${this.ownerId},${session.id},${saved.drawings}) ON CONFLICT (owner_id,session_id) DO UPDATE SET json=EXCLUDED.json`;
       await tx`INSERT INTO terminal_checkpoints (owner_id,session_id,saved_at,payload) VALUES (${this.ownerId},${session.id},${saved.savedAt},${saved}::jsonb) ON CONFLICT (owner_id,session_id) DO UPDATE SET saved_at=EXCLUDED.saved_at, payload=EXCLUDED.payload`;
     });
   }
@@ -1034,6 +1110,7 @@ export class PostgresTradingStore {
       const session = await this.lockedSession(tx, sessionId);
       if (session.endedAt !== undefined)
         throw new HttpError(409, 'Торговая сессия уже завершена.');
+      await this.seedSessionDrawings(tx, [sessionId]);
       const claimed = await tx<
         { session_id: string }[]
       >`DELETE FROM terminal_checkpoints WHERE owner_id=${this.ownerId} AND session_id=${sessionId} AND saved_at=${savedAt} RETURNING session_id`;
@@ -1604,6 +1681,16 @@ export class PostgresTradingStore {
           break;
         }
       }
+      if (batch.table === 'sessions')
+        await this.seedSessionDrawings(
+          tx,
+          batch.records.map((row) => row.id),
+        );
+      else if (batch.table === 'suspendedSimulations')
+        await this.seedSessionDrawings(
+          tx,
+          batch.records.map((row) => row.sessionId),
+        );
       // A competing insert can win after preflight. Reject it instead of silently
       // accepting ON CONFLICT DO NOTHING, rolling this whole batch back.
       await this.assertLegacyUnchanged(tx, batch);
@@ -1657,6 +1744,12 @@ export async function handleHistory(
           id(url.searchParams.get('id') ?? url.searchParams.get('sessionId')),
         ),
       );
+    if (resource === 'drawings')
+      return json({
+        json: await store.loadSessionDrawings(
+          id(url.searchParams.get('id') ?? url.searchParams.get('sessionId')),
+        ),
+      });
     if (resource === 'recovery')
       return json(
         await store.previewRecovery(
@@ -1720,6 +1813,9 @@ export async function handleHistory(
       break;
     case 'saveSimulation':
       await store.saveSimulation(args[0] as SavedSimulation);
+      break;
+    case 'saveSessionDrawings':
+      await store.saveSessionDrawings(id(args[0]), args[1] as string);
       break;
     case 'recoverSession':
       return json(

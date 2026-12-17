@@ -1,25 +1,40 @@
 import type { MarketRepository } from './market-repository';
-import type { SimulationEngine } from './simulation-engine';
 
-/** Keep annotations for one simulation without writing them to the instrument. */
+export interface SimulationDrawingPersistence {
+  load(): Promise<string | undefined>;
+  save(json: string): Promise<void>;
+}
+
+/** Keep drawings isolated by session, with optional durable storage. */
 export function withSimulationDrawings(
   repository: MarketRepository,
-  simulation: Pick<SimulationEngine, 'getSnapshot'>,
   initialDrawings?: string,
+  persistence?: SimulationDrawingPersistence,
 ): MarketRepository {
   let drawings = initialDrawings;
-  const finished = () => {
-    const { status } = simulation.getSnapshot();
-    return status === 'finished' || status === 'error';
-  };
+  let changed = false;
+  let loading: Promise<void> | undefined;
   return {
     ...repository,
     async loadDrawings() {
-      if (finished()) drawings = undefined;
+      if (persistence) {
+        loading ??= persistence
+          .load()
+          .then((saved) => {
+            if (!changed) drawings = saved ?? drawings;
+          })
+          .catch((cause: unknown) => {
+            loading = undefined;
+            throw cause;
+          });
+        await loading;
+      }
       return drawings;
     },
     async saveDrawings(_instrumentId, json) {
-      drawings = finished() ? undefined : json;
+      drawings = json;
+      changed = true;
+      await persistence?.save(json);
     },
   };
 }

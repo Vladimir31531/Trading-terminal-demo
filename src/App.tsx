@@ -19,6 +19,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { hydrateRestoredTradingQuote } from './application/restore-trading-quote';
 import { SimulationEngine } from './application/simulation-engine';
 import { withSimulationDrawings } from './application/simulation-market-repository';
 import { TradingEngine } from './application/trading-engine';
@@ -119,14 +120,20 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
   );
   const chartRepository = useMemo(
     () =>
-      activeSimulation
-        ? withSimulationDrawings(
-            marketRepository,
-            activeSimulation,
-            drawingSeed,
-          )
+      activeSimulation && activeTrading
+        ? withSimulationDrawings(marketRepository, drawingSeed, {
+            load: () =>
+              tradingHistory.loadSessionDrawings(
+                activeTrading.getSnapshot().sessionId,
+              ),
+            save: (json) =>
+              tradingHistory.saveSessionDrawings(
+                activeTrading.getSnapshot().sessionId,
+                json,
+              ),
+          })
         : marketRepository,
-    [activeSimulation, drawingSeed],
+    [activeSimulation, activeTrading, drawingSeed],
   );
 
   useEffect(
@@ -230,6 +237,9 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
     try {
       restoreSpeed();
       simulation?.pause();
+      const drawings = chart.current?.exportDrawings();
+      if (drawings !== undefined && simulationInstrument)
+        await chartRepository.saveDrawings(simulationInstrument.id, drawings);
       await trading?.finish(simulation?.getSnapshot().time);
       const persistenceError = trading?.getSnapshot().error;
       if (persistenceError) throw new Error(persistenceError);
@@ -265,15 +275,17 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
       const finished = ['finished', 'error'].includes(
         simulation.getSnapshot().status,
       );
+      const drawings =
+        chart.current?.exportDrawings() ??
+        (await chartRepository.loadDrawings(simulationInstrument.id));
+      if (drawings !== undefined)
+        await chartRepository.saveDrawings(simulationInstrument.id, drawings);
       if (finished) {
         await trading.finish(simulation.getSnapshot().time);
         const persistenceError = trading.getSnapshot().error;
         if (persistenceError) throw new Error(persistenceError);
       } else {
         const replay = simulation.exportCheckpoint();
-        const drawings =
-          chart.current?.exportDrawings() ??
-          (await chartRepository.loadDrawings(simulationInstrument.id));
         const tradingState = await trading.checkpoint();
         const sessionId = tradingState.snapshot.sessionId;
         const savedAt = Date.now();
@@ -378,7 +390,8 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
         }
         saved = candidate.saved;
       }
-      const instrument = items.find((item) => item.id === saved.instrument.id);
+      const savedInstrumentId = saved.instrument.id;
+      const instrument = items.find((item) => item.id === savedInstrumentId);
       if (!instrument || instrument.datasetId !== saved.instrument.datasetId)
         throw new Error(
           'Не удалось продолжить симуляцию: инструмент удалён или его CSV был заменён.',
@@ -388,6 +401,7 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
         throw new Error(
           'Сохранённые время симуляции и состояние торговли не совпадают.',
         );
+      saved = await hydrateRestoredTradingQuote(saved, marketRepository);
       next = SimulationEngine.restore(
         instrument.datasetId,
         saved.settings,

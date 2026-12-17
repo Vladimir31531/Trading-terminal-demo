@@ -19,7 +19,12 @@ import type { SimulationEngine } from '../application/simulation-engine';
 import type { TradingEngine } from '../application/trading-engine';
 import type { Candle, Instrument, Timeframe } from '../domain/market';
 import { pricePrecision as decimalPlaces } from '../domain/price-precision';
-import type { TradeOrder, TradeProtection, TradeSide } from '../domain/trading';
+import type {
+  TradeOrder,
+  TradeProtection,
+  TradeSide,
+  TradingSnapshot,
+} from '../domain/trading';
 import { bindChartGestures } from './chart-gestures';
 import { DaySeparators } from './day-separators';
 import { waitForHistoryIdle } from './history-idle';
@@ -51,6 +56,52 @@ interface ChartSession {
   cancelGesture(): void;
   exportDrawings(): string | undefined;
   setTimeZone(timeZone: string): void;
+}
+
+interface ChartTradeMenu {
+  x: number;
+  y: number;
+  price: number;
+  side: TradeSide;
+  volume: number;
+}
+
+export function handleTradeContextMenu({
+  event,
+  snapshot,
+  bounds,
+  price,
+  volume,
+  open,
+  error,
+}: {
+  event: MouseEvent;
+  snapshot: Pick<TradingSnapshot, 'finished' | 'currentPrice'>;
+  bounds: Pick<DOMRect, 'left' | 'top' | 'width' | 'height'>;
+  price: number | null;
+  volume: number;
+  open: (menu: ChartTradeMenu) => void;
+  error: (message: string | undefined) => void;
+}): void {
+  const currentPrice = snapshot.currentPrice;
+  if (snapshot.finished) return;
+  event.preventDefault();
+  if (currentPrice === undefined) {
+    error('Дождитесь загрузки текущей цены симуляции.');
+    return;
+  }
+  if (price === null) return;
+  error(undefined);
+  open({
+    x: Math.max(
+      8,
+      Math.min(event.clientX - bounds.left + 8, bounds.width - 190),
+    ),
+    y: Math.max(8, Math.min(event.clientY - bounds.top, bounds.height - 56)),
+    price,
+    side: price <= currentPrice ? 'buy' : 'sell',
+    volume,
+  });
 }
 
 export function useMarketChart(
@@ -92,13 +143,7 @@ export function useMarketChart(
       height: 0,
       markers: [],
     });
-  const [tradeMenu, setTradeMenu] = useState<{
-    x: number;
-    y: number;
-    price: number;
-    side: TradeSide;
-    volume: number;
-  }>();
+  const [tradeMenu, setTradeMenu] = useState<ChartTradeMenu>();
   const [tradeError, setTradeError] = useState<string>();
   const closeTradeMenu = useCallback(() => setTradeMenu(undefined), []);
   const clearTradeError = useCallback(() => setTradeError(undefined), []);
@@ -255,10 +300,6 @@ export function useMarketChart(
         intraday: !['1D', '1W', '1M'].includes(timeframe),
       }),
     });
-    const simulationEnded = () => {
-      const status = simulation?.getSnapshot().status;
-      return status === 'finished' || status === 'error';
-    };
     let tradeDrag:
       | {
           pointerId: number;
@@ -731,30 +772,15 @@ export function useMarketChart(
     const contextMenu = (event: MouseEvent) => {
       const { trading: engine, tradeVolume: volume } = tradeOptions.current;
       if (!engine) return;
-      const tradingSnapshot = engine.getSnapshot();
-      const currentPrice = tradingSnapshot.currentPrice;
       const bounds = host.getBoundingClientRect();
-      const price = series.coordinateToPrice(event.clientY - bounds.top);
-      if (
-        tradingSnapshot.finished ||
-        currentPrice === undefined ||
-        price === null
-      )
-        return;
-      event.preventDefault();
-      setTradeError(undefined);
-      setTradeMenu({
-        x: Math.max(
-          8,
-          Math.min(event.clientX - bounds.left + 8, bounds.width - 190),
-        ),
-        y: Math.max(
-          8,
-          Math.min(event.clientY - bounds.top, bounds.height - 56),
-        ),
-        price,
-        side: price <= currentPrice ? 'buy' : 'sell',
+      handleTradeContextMenu({
+        event,
+        snapshot: engine.getSnapshot(),
+        bounds,
+        price: series.coordinateToPrice(event.clientY - bounds.top),
         volume,
+        open: setTradeMenu,
+        error: setTradeError,
       });
     };
     const doubleClick = (event: MouseEvent) => {
@@ -806,17 +832,6 @@ export function useMarketChart(
         if (!disposed) setMeasurement(next);
       },
     });
-    const clearFinishedSimulationDrawings = () => {
-      if (disposed || !initialized || !simulationEnded()) return;
-      gestures.cancel();
-      manager.setTool(null);
-      manager.clear();
-      clearTimeout(saveTimer);
-      setSelected(undefined);
-    };
-    const unsubscribeSimulation = simulation?.subscribe(
-      clearFinishedSimulationDrawings,
-    );
     session.current = {
       manager,
       priceToCoordinate: (price) => series.priceToCoordinate(price),
@@ -893,9 +908,8 @@ export function useMarketChart(
         } else {
           showLatest();
         }
-        if (drawings && !simulationEnded()) manager.importJSON(drawings);
+        if (drawings) manager.importJSON(drawings);
         initialized = true;
-        clearFinishedSimulationDrawings();
         unsubscribeReplay = simulation?.onCandles(replay);
         setCandle(bars.at(-1));
         setLoading(false);
@@ -911,7 +925,6 @@ export function useMarketChart(
       if (initialized && viewportInteraction) rememberViewport();
       disposed = true;
       operation.abort();
-      unsubscribeSimulation?.();
       unsubscribeReplay?.();
       releaseBootstrap?.();
       pendingHistory?.cancel();

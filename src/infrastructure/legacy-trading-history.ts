@@ -19,8 +19,11 @@ import type {
   TradingSessionSummary,
 } from '../domain/trading';
 
+/** Kept on the existing row so legacy exports include drawings without a schema upgrade. */
+type LocalTradingSession = TradingSession & { drawings?: string };
+
 class TradingDatabase extends Dexie {
-  sessions!: Table<TradingSession, string>;
+  sessions!: Table<LocalTradingSession, string>;
   trades!: Table<ClosedTrade, string>;
   balanceHistory!: Table<BalanceHistoryEntry, string>;
   suspendedSimulations!: Table<SavedSimulation, string>;
@@ -56,6 +59,22 @@ const database = new TradingDatabase();
 export { database as legacyTradingDatabase };
 
 export const tradingHistory = {
+  async loadSessionDrawings(sessionId: string): Promise<string | undefined> {
+    const session = await database.sessions.get(sessionId);
+    if (!session) throw new Error('Торговая сессия больше не существует.');
+    return (
+      session.drawings ??
+      (await database.suspendedSimulations.get(sessionId))?.drawings
+    );
+  },
+
+  async saveSessionDrawings(sessionId: string, json: string): Promise<void> {
+    const changed = await database.sessions.update(sessionId, {
+      drawings: json,
+    });
+    if (!changed) throw new Error('Торговая сессия больше не существует.');
+  },
+
   watchCharacteristics(
     onChange: (characteristics: TradeCharacteristic[]) => void,
     onError: (cause: unknown) => void,
@@ -203,7 +222,12 @@ export const tradingHistory = {
   async getSavedSimulation(
     sessionId: string,
   ): Promise<SavedSimulation | undefined> {
-    return database.suspendedSimulations.get(sessionId);
+    const saved = await database.suspendedSimulations.get(sessionId);
+    if (!saved) return;
+    const session = await database.sessions.get(sessionId);
+    return session?.drawings === undefined
+      ? saved
+      : { ...saved, drawings: session.drawings };
   },
 
   watchSavedSimulations(
@@ -234,6 +258,10 @@ export const tradingHistory = {
         }
         if (!session || session.endedAt !== undefined)
           throw new Error('Торговая сессия уже завершена или удалена.');
+        if (session.drawings === undefined && saved.drawings !== undefined)
+          await database.sessions.update(sessionId, {
+            drawings: saved.drawings,
+          });
         await database.suspendedSimulations.delete(sessionId);
       },
     );

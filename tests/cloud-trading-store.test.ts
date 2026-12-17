@@ -336,6 +336,27 @@ describe('cloud trading history request validation', () => {
       ).rejects.toMatchObject({ status: 400 });
   });
 
+  test('rejects non-array or oversized session drawings before querying history', async () => {
+    for (const value of [undefined, {}, 1, '', '{}', 'null', 'broken'])
+      await expect(
+        handleHistory(
+          post('saveSessionDrawings', [session.id, value]),
+          disconnected,
+          'owner',
+        ),
+      ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      handleHistory(
+        post('saveSessionDrawings', [
+          session.id,
+          JSON.stringify(['я'.repeat(1024 * 1024)]),
+        ]),
+        disconnected,
+        'owner',
+      ),
+    ).rejects.toMatchObject({ status: 413 });
+  });
+
   test('keeps normal staging and checkpoints free of unconfirmed review attachments', async () => {
     const pending = review();
     const withPhoto = {
@@ -555,6 +576,7 @@ integration('cloud trading history PostgreSQL transactions', () => {
       '002-market.sql',
       '003-preferences.sql',
       '004-review-photo-parts.sql',
+      '005-session-drawings.sql',
     ])
       await sql.unsafe(
         await Bun.file(
@@ -572,6 +594,192 @@ integration('cloud trading history PostgreSQL transactions', () => {
       await sql`DELETE FROM market_datasets WHERE owner_id=${owner}`;
     }
     await sql.close();
+  });
+
+  test('keeps session drawings after a checkpoint is claimed and a fresh client loads them', async () => {
+    const { owner, store } = client();
+    const drawings =
+      '[{"id":"saved-line","kind":"horizontal-line","points":[{"time":121,"price":4001}]}]';
+    await store.startSession(session);
+    await store.saveSimulation({ ...checkpoint(), drawings });
+    await store.claimSavedSimulation(session.id, 1);
+    expect(await store.getSavedSimulation(session.id)).toBeUndefined();
+    const response = await handleHistory(
+      new Request(
+        `https://terminal.example/api/history?resource=drawings&id=${session.id}`,
+      ),
+      sql,
+      owner,
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ json: drawings });
+  });
+
+  test('uses latest autosaved drawings through snapshots and recovery and keeps explicit clearing', async () => {
+    const { owner, store, recordedSession, trades, balances } =
+      await recoveryFixture();
+    const initial = await store.previewRecovery(session.id);
+    const saved = { ...initial.saved, drawings: '[{"id":"older"}]' };
+    await store.saveSimulation(saved);
+    const latest = '[{"id":"latest"}]';
+    const response = await handleHistory(
+      post('saveSessionDrawings', [session.id, latest]),
+      sql,
+      owner,
+    );
+    expect(response.status).toBe(200);
+    expect((await store.getSavedSimulation(session.id))?.drawings).toBe(latest);
+    expect((await store.previewRecovery(session.id)).saved.drawings).toBe(
+      latest,
+    );
+    await store.saveSimulation({
+      ...saved,
+      savedAt: saved.savedAt + 1,
+      drawings: undefined,
+    });
+    expect((await store.getSavedSimulation(session.id))?.drawings).toBe(latest);
+    await store.saveSessionDrawings(session.id, '[]');
+    expect((await store.getSavedSimulation(session.id))?.drawings).toBe('[]');
+    await store.claimSavedSimulation(session.id, saved.savedAt + 1);
+    const preview = await store.previewRecovery(session.id);
+    expect(preview.source).toBe('history');
+    expect(preview.saved.drawings).toBe('[]');
+    const recovered = await store.recoverSession(
+      session.id,
+      recoveryExpected(preview),
+    );
+    expect(recovered.saved.drawings).toBe('[]');
+    expect(await store.loadSessionDrawings(session.id)).toBe('[]');
+    expect(await store.getSession(session.id)).toEqual(recordedSession);
+    expect((await store.list('trades', session.id, null)).items).toEqual(
+      trades,
+    );
+    expect((await store.list('balance', session.id, null)).items).toEqual(
+      balances,
+    );
+  });
+
+  test('persists final drawing edits after natural completion without changing the ended session', async () => {
+    const { store } = client();
+    await store.startSession(session);
+    await store.saveSessionDrawings(session.id, '[{"id":"before-finish"}]');
+    await store.finishSession(session.id, 150_000);
+    const finished = await store.getSession(session.id);
+    const balances = await store.list('balance', session.id, null);
+    expect(await store.loadSessionDrawings(session.id)).toBe(
+      '[{"id":"before-finish"}]',
+    );
+    await store.saveSessionDrawings(session.id, '[{"id":"last-edit"}]');
+    expect(await store.loadSessionDrawings(session.id)).toBe(
+      '[{"id":"last-edit"}]',
+    );
+    expect(await store.getSession(session.id)).toEqual(finished);
+    expect(await store.list('balance', session.id, null)).toEqual(balances);
+  });
+
+  test('scopes drawings by session and owner and removes them only with their session', async () => {
+    const { owner, store } = client();
+    const other = client();
+    await store.startSession(session);
+    await store.startSession({ ...session, id: 'second-session' });
+    await other.store.startSession(session);
+    const empty = await handleHistory(
+      new Request(
+        `https://terminal.example/api/history?resource=drawings&id=${session.id}`,
+      ),
+      sql,
+      owner,
+    );
+    expect(await empty.json()).toEqual({});
+    await store.saveSessionDrawings(session.id, '[{"id":"first"}]');
+    await store.saveSessionDrawings('second-session', '[{"id":"second"}]');
+    expect(await store.loadSessionDrawings(session.id)).toBe(
+      '[{"id":"first"}]',
+    );
+    expect(await store.loadSessionDrawings('second-session')).toBe(
+      '[{"id":"second"}]',
+    );
+    expect(await other.store.loadSessionDrawings(session.id)).toBeUndefined();
+    expect(
+      await rejected(other.store.loadSessionDrawings('second-session')),
+    ).toMatchObject({ status: 404 });
+    expect(
+      await rejected(other.store.saveSessionDrawings('second-session', '[]')),
+    ).toMatchObject({ status: 404 });
+    await store.deleteSession(session.id);
+    await store.startSession(session);
+    expect(await store.loadSessionDrawings(session.id)).toBeUndefined();
+    expect(await store.loadSessionDrawings('second-session')).toBe(
+      '[{"id":"second"}]',
+    );
+  });
+
+  test('loads pre-upgrade session/checkpoint drawings and preserves them when the checkpoint is claimed', async () => {
+    for (const legacySessionDrawings of [
+      undefined,
+      '[{"id":"legacy-session"}]',
+    ]) {
+      const { owner, store } = client();
+      await store.startSession({
+        ...session,
+        ...(legacySessionDrawings === undefined
+          ? {}
+          : { drawings: legacySessionDrawings }),
+      });
+      const saved = { ...checkpoint(), drawings: '{"drawings":[]}' };
+      // A pre-upgrade checkpoint has no row in the new drawings table.
+      await sql`INSERT INTO terminal_checkpoints (owner_id,session_id,saved_at,payload) VALUES (${owner},${session.id},${saved.savedAt},${saved}::jsonb)`;
+      const expected = legacySessionDrawings ?? saved.drawings;
+      expect(await store.loadSessionDrawings(session.id)).toBe(expected);
+      expect((await store.getSavedSimulation(session.id))?.drawings).toBe(
+        expected,
+      );
+      await store.claimSavedSimulation(session.id, saved.savedAt);
+      await sql.unsafe(
+        await Bun.file(
+          new URL(
+            '../server/cloud/migrations/005-session-drawings.sql',
+            import.meta.url,
+          ),
+        ).text(),
+      );
+      expect(
+        await new PostgresTradingStore(sql, owner).loadSessionDrawings(
+          session.id,
+        ),
+      ).toBe(expected);
+    }
+  });
+
+  test('imports legacy drawing fields without overwriting later autosaved drawings on retry', async () => {
+    const { store } = client();
+    const legacySession = { ...session, drawings: '[{"id":"session-backup"}]' };
+    const saved = { ...checkpoint(), drawings: '[{"id":"checkpoint-backup"}]' };
+    for (const batch of [
+      { table: 'sessions', records: [legacySession] },
+      { table: 'suspendedSimulations', records: [saved] },
+    ])
+      await store.importLegacy(batch);
+    expect(await store.loadSessionDrawings(session.id)).toBe(
+      legacySession.drawings,
+    );
+    await store.saveSessionDrawings(session.id, '[{"id":"new-autosave"}]');
+    await store.importLegacy({ table: 'sessions', records: [legacySession] });
+    await store.importLegacy({
+      table: 'suspendedSimulations',
+      records: [saved],
+    });
+    expect(await store.loadSessionDrawings(session.id)).toBe(
+      '[{"id":"new-autosave"}]',
+    );
+    expect((await store.getSavedSimulation(session.id))?.drawings).toBe(
+      '[{"id":"new-autosave"}]',
+    );
+    expect(await store.getSession(session.id)).toEqual(legacySession);
+    await store.claimSavedSimulation(session.id, saved.savedAt);
+    expect(await store.loadSessionDrawings(session.id)).toBe(
+      '[{"id":"new-autosave"}]',
+    );
   });
 
   test('previews recovery from the last persisted close without writing a checkpoint or history', async () => {

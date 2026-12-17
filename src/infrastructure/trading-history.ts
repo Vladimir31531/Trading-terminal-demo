@@ -26,6 +26,7 @@ type Resource =
 const POLL_INTERVAL_MS = 15_000;
 const PHOTO_PART_BYTES = 750 * 1024;
 const observers = new Map<string, CloudObserver>();
+const sessionDrawingWrites = new Map<string, Promise<void>>();
 
 function localHistory(): Promise<LegacyHistory> {
   return import('./legacy-trading-history').then(
@@ -211,6 +212,39 @@ export async function uploadCloudPhoto(
 }
 
 export const tradingHistory = {
+  async loadSessionDrawings(sessionId: string): Promise<string | undefined> {
+    await sessionDrawingWrites.get(sessionId);
+    if (!isCloudMode())
+      return (await localHistory()).loadSessionDrawings(sessionId);
+    return (
+      await getJson<{ json?: string }>(
+        `/api/history?resource=drawings&id=${encodeURIComponent(sessionId)}`,
+      )
+    ).json;
+  },
+  saveSessionDrawings(sessionId: string, json: string): Promise<void> {
+    const cloud = isCloudMode();
+    const previous = sessionDrawingWrites.get(sessionId);
+    // As with instrument drawings, a failed save must not block later edits.
+    const write = (
+      previous ? previous.catch(() => undefined) : Promise.resolve()
+    ).then(async () => {
+      if (!cloud)
+        return (await localHistory()).saveSessionDrawings(sessionId, json);
+      // Drawings do not change watched trading history or account balances.
+      await postJson('/api/history', {
+        action: 'saveSessionDrawings',
+        args: [sessionId, json],
+      });
+    });
+    sessionDrawingWrites.set(sessionId, write);
+    const clear = () => {
+      if (sessionDrawingWrites.get(sessionId) === write)
+        sessionDrawingWrites.delete(sessionId);
+    };
+    void write.then(clear, clear);
+    return write;
+  },
   watchCharacteristics(
     onChange: (items: TradeCharacteristic[]) => void,
     onError: (cause: unknown) => void,
@@ -259,6 +293,7 @@ export const tradingHistory = {
     await mutate('saveSimulation', value);
   },
   async getSavedSimulation(id: string): Promise<SavedSimulation | undefined> {
+    await sessionDrawingWrites.get(id);
     if (!isCloudMode()) return (await localHistory()).getSavedSimulation(id);
     return (
       (await getJson<SavedSimulation | null>(
