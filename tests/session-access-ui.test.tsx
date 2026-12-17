@@ -1,9 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
-import App from '../src/App';
 import { SessionResumeButton } from '../src/components/TradingSessionsPage';
 import type { TradingSession } from '../src/domain/trading';
-import { isCloudMode, setRuntimeConfig } from '../src/infrastructure/cloud-api';
 
 const session: TradingSession = {
   id: 'unfinished-without-checkpoint',
@@ -17,17 +15,6 @@ const session: TradingSession = {
 const resume = async (_sessionId: string) => {};
 
 describe('access to unfinished trading sessions', () => {
-  test('keeps the save action visible before a chart or instrument is loaded', () => {
-    const mode = isCloudMode() ? 'cloud' : 'local';
-    setRuntimeConfig({ mode: 'cloud' });
-    try {
-      const html = renderToStaticMarkup(<App />);
-      expect(html).toContain('Сохранить симуляцию</button>');
-      expect(html).toContain('title="Сохранить симуляцию с любой страницы"');
-    } finally {
-      setRuntimeConfig({ mode });
-    }
-  });
   test('offers enabled continuation for an older session without a checkpoint or initial balance', () => {
     const html = renderToStaticMarkup(
       <SessionResumeButton session={session} onResume={resume} />,

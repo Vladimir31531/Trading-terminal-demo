@@ -9,7 +9,6 @@ import {
   Play,
   Plus,
   RefreshCw,
-  Save,
   Trash2,
 } from 'lucide-react';
 import {
@@ -94,7 +93,6 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
   >([]);
   const [sessionBusy, setSessionBusy] = useState(false);
   const [sessionError, setSessionError] = useState<string>();
-  const [sessionNotice, setSessionNotice] = useState<string>();
   const [recovery, setRecovery] = useState<SessionRecovery>();
   const [recoveryError, setRecoveryError] = useState<string>();
   const sessionOperation = useRef(false);
@@ -204,7 +202,6 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
     nextTrading.connect(next);
     simulation?.destroy();
     setSessionError(undefined);
-    setSessionNotice(undefined);
     setDrawingSeed(undefined);
     setSimulationInstrument(selected);
     setTrading(nextTrading);
@@ -230,7 +227,6 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
     if (sessionOperation.current) return;
     sessionOperation.current = true;
     setSessionBusy(true);
-    setSessionNotice(undefined);
     try {
       restoreSpeed();
       simulation?.pause();
@@ -310,11 +306,6 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
       simulation.destroy();
       setSimulation(undefined);
       setTrading(undefined);
-      setSessionNotice(
-        finished
-          ? 'Сессия завершена. История сделок сохранена.'
-          : 'Симуляция сохранена. Её можно продолжить из списка торговых сессий.',
-      );
       return true;
     } catch (cause) {
       setSessionError(
@@ -343,36 +334,6 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
     setPage(nextPage);
   }
 
-  async function saveFromSidebar(): Promise<void> {
-    if (sessionOperation.current) return;
-    if (simulation) {
-      await suspendSimulation();
-      return;
-    }
-    setPage('sessions');
-    setSessionNotice(
-      'Выберите «Продолжить» у нужной сессии. После её открытия можно сохранить текущее состояние этой кнопкой.',
-    );
-  }
-
-  function continueFromSidebar(): void {
-    if (sessionOperation.current) return;
-    const liveSessionId =
-      trading?.getSnapshot().finished === false
-        ? trading.getSnapshot().sessionId
-        : undefined;
-    const sessionId =
-      liveSessionId ??
-      (page === 'chart' ? savedForInstrument?.sessionId : undefined);
-    if (sessionId) resumeFromHeader(sessionId);
-    else {
-      setPage('sessions');
-      setSessionNotice(
-        'Выберите «Продолжить» в строке нужной торговой сессии.',
-      );
-    }
-  }
-
   async function resumeSimulation(
     sessionId: string,
     confirmedRecovery?: SessionRecovery,
@@ -397,7 +358,6 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
     setSessionBusy(true);
     setSessionError(undefined);
     let next: SimulationEngine | undefined;
-    setSessionNotice(undefined);
     try {
       const [stored, session, items] = await Promise.all([
         tradingHistory.getSavedSimulation(sessionId),
@@ -703,33 +663,6 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
             <History size={15} strokeWidth={1.5} />
             <span>Торговые сессии</span>
           </button>
-          <Button
-            className="mx-4 mb-2 justify-start"
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={sessionBusy}
-            onClick={() => void saveFromSidebar()}
-            title="Сохранить симуляцию с любой страницы"
-          >
-            {sessionBusy ? (
-              <LoaderCircle className="size-4 animate-spin" />
-            ) : (
-              <Save size={15} />
-            )}
-            {sessionBusy ? 'Сохраняем…' : 'Сохранить симуляцию'}
-          </Button>
-          <Button
-            className="mx-4 mb-2 justify-start"
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={sessionBusy}
-            onClick={continueFromSidebar}
-            aria-label="Продолжить торговую сессию"
-          >
-            <Play size={15} /> Продолжить сессию
-          </Button>
           <div className="sidebar-footer">
             {isCloudMode() ? (
               <Database size={15} strokeWidth={1.5} />
@@ -753,14 +686,6 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
           {sessionError && (
             <p className="form-error mx-4 my-2" role="alert">
               {sessionError}
-            </p>
-          )}
-          {sessionNotice && (
-            <p
-              className="mx-4 my-2 text-sm text-muted-foreground"
-              role="status"
-            >
-              {sessionNotice}
             </p>
           )}
           {page === 'sessions' ? (
