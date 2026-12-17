@@ -227,49 +227,87 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
     setTrading(undefined);
   }
 
-  async function suspendSimulation() {
+  async function suspendSimulation(): Promise<boolean> {
     if (
       !simulation ||
       !trading ||
       !simulationInstrument ||
       sessionOperation.current
     )
-      return;
+      return false;
     sessionOperation.current = true;
     setSessionBusy(true);
     setSessionError(undefined);
-    simulation.pause();
     try {
-      const replay = simulation.exportCheckpoint();
-      const drawings =
-        chart.current?.exportDrawings() ??
-        (await chartRepository.loadDrawings(simulationInstrument.id));
-      const tradingState = await trading.checkpoint();
-      await tradingHistory.saveSimulation({
-        sessionId: tradingState.snapshot.sessionId,
-        instrument: simulationInstrument,
-        settings: { ...simulation.settings },
-        replay,
-        trading: tradingState,
-        timeframe,
-        tradeVolume,
-        drawings,
-        savedAt: Date.now(),
-      });
+      restoreSpeed();
+      simulation.pause();
+      if (['finished', 'error'].includes(simulation.getSnapshot().status)) {
+        await trading.finish(simulation.getSnapshot().time);
+        const persistenceError = trading.getSnapshot().error;
+        if (persistenceError) throw new Error(persistenceError);
+      } else {
+        const replay = simulation.exportCheckpoint();
+        const drawings =
+          chart.current?.exportDrawings() ??
+          (await chartRepository.loadDrawings(simulationInstrument.id));
+        const tradingState = await trading.checkpoint();
+        const sessionId = tradingState.snapshot.sessionId;
+        const savedAt = Date.now();
+        await tradingHistory.saveSimulation({
+          sessionId,
+          instrument: simulationInstrument,
+          settings: { ...simulation.settings },
+          replay,
+          trading: tradingState,
+          timeframe,
+          tradeVolume,
+          drawings,
+          savedAt,
+        });
+        setSavedSimulations((current) => [
+          {
+            sessionId,
+            instrument: {
+              id: simulationInstrument.id,
+              ticker: simulationInstrument.ticker,
+              datasetId: simulationInstrument.datasetId,
+            },
+            replay: { time: replay.time },
+            savedAt,
+          },
+          ...current.filter((saved) => saved.sessionId !== sessionId),
+        ]);
+      }
       trading.detach();
       simulation.destroy();
       setSimulation(undefined);
       setTrading(undefined);
+      return true;
     } catch (cause) {
       setSessionError(
         cause instanceof Error
           ? cause.message
           : 'Не удалось сохранить симуляцию. Она остаётся на паузе.',
       );
+      return false;
     } finally {
       sessionOperation.current = false;
       setSessionBusy(false);
     }
+  }
+
+  async function navigate(
+    nextPage: typeof page,
+    instrumentId = selectedId,
+  ): Promise<void> {
+    if (
+      sessionOperation.current ||
+      (nextPage === page && instrumentId === selectedId)
+    )
+      return;
+    if (simulation && !(await suspendSimulation())) return;
+    setSelectedId(instrumentId);
+    setPage(nextPage);
   }
 
   async function resumeSimulation(sessionId: string): Promise<void> {
@@ -450,6 +488,18 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
             className="brand sidebar-brand"
             href="/"
             aria-label="Terminal — главная"
+            onClick={(event) => {
+              if (
+                event.button !== 0 ||
+                event.ctrlKey ||
+                event.metaKey ||
+                event.shiftKey ||
+                event.altKey
+              )
+                return;
+              event.preventDefault();
+              void navigate('chart');
+            }}
           >
             <span className="brand-mark">
               <ChartCandlestick size={18} strokeWidth={1.7} />
@@ -495,7 +545,7 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
                     <button
                       type="button"
                       className="instrument-select"
-                      onClick={() => setSelectedId(instrument.id)}
+                      onClick={() => void navigate('chart', instrument.id)}
                       aria-current={
                         instrument.id === selectedId ? 'true' : undefined
                       }
@@ -539,7 +589,8 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
             type="button"
             className={`sidebar-history-link ${page === 'sessions' ? 'is-active' : ''}`}
             aria-current={page === 'sessions' ? 'page' : undefined}
-            onClick={() => setPage('sessions')}
+            onClick={() => void navigate('sessions')}
+            disabled={sessionBusy}
           >
             <History size={15} strokeWidth={1.5} />
             <span>Торговые сессии</span>
@@ -566,7 +617,7 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
         <main className="main-panel">
           {page === 'sessions' ? (
             <TradingSessionsPage
-              onBack={() => setPage('chart')}
+              onBack={() => void navigate('chart')}
               onBeforeDelete={stopSessionBeforeDelete}
               onDeleteTrade={deleteTrade}
               savedSimulations={savedSimulations}
