@@ -1,6 +1,9 @@
 import type { Instrument } from './market';
 import type { SavedSimulation } from './saved-simulation';
-import { validateSimulationSettings } from './simulation';
+import {
+  validateSimulationInstruments,
+  validateSimulationSettings,
+} from './simulation';
 import {
   type BalanceHistoryEntry,
   type ClosedTrade,
@@ -18,6 +21,7 @@ export interface SessionRecoveryInput {
   balanceHistory: readonly BalanceHistoryEntry[];
   pendingReviews?: readonly PendingTradeReview[];
   pointValuePer001?: number;
+  pointValues?: Readonly<Record<string, number>>;
   savedAt: number;
 }
 
@@ -45,7 +49,13 @@ export function buildRecoveredSimulation(
     session.datasetId !== instrument.datasetId
   )
     throw new Error('Инструмент удалён или его CSV был заменён.');
-  if (!Number.isFinite(instrument.pointSize) || instrument.pointSize <= 0)
+  const instruments = session.instruments ?? [instrument];
+  const byId = new Map(instruments.map((item) => [item.id, item]));
+  if (
+    instruments.some(
+      (item) => !Number.isFinite(item.pointSize) || item.pointSize <= 0,
+    )
+  )
     throw new Error('У инструмента отсутствует корректный размер пункта.');
   if (!Number.isSafeInteger(savedAt) || savedAt < 0)
     throw new Error('Некорректное время восстановления.');
@@ -53,7 +63,7 @@ export function buildRecoveredSimulation(
     trades.some(
       (trade) =>
         trade.sessionId !== session.id ||
-        trade.instrumentId !== instrument.id ||
+        !byId.has(trade.instrumentId) ||
         !Number.isSafeInteger(trade.ticket) ||
         trade.ticket < 1 ||
         !Number.isFinite(trade.closedAt) ||
@@ -76,8 +86,13 @@ export function buildRecoveredSimulation(
   const initial = balanceHistory.find((entry) => entry.kind === 'initial');
   const startTime =
     session.simulationStartTime ?? initial?.time ?? instrument.firstTime;
-  const settings = { startTime, endTime: instrument.lastTime, speed: 1 };
-  validateSimulationSettings(settings, instrument);
+  const settings = session.simulationSettings ?? {
+    startTime,
+    endTime: instrument.lastTime,
+    speed: 1,
+  };
+  if (session.instruments) validateSimulationInstruments(settings, instruments);
+  else validateSimulationSettings(settings, instrument);
   let time = startTime;
   let nextTicket = 1;
   let balanceSequence = 0;
@@ -86,9 +101,13 @@ export function buildRecoveredSimulation(
     time = Math.max(time, trade.closedAt);
     nextTicket = Math.max(nextTicket, trade.ticket + 1);
     const orderId = trade.orderId ?? trade.id;
+    const scope = session.instruments
+      ? { instrumentId: trade.instrumentId }
+      : {};
     markers.push(
       {
         id: `recovery-open-${index}`,
+        ...scope,
         orderId,
         phase: 'open',
         time: trade.openedAt,
@@ -97,6 +116,7 @@ export function buildRecoveredSimulation(
       },
       {
         id: `recovery-close-${index}`,
+        ...scope,
         orderId,
         phase: 'close',
         time: trade.closedAt,
@@ -114,41 +134,56 @@ export function buildRecoveredSimulation(
       'После последней сохранённой точки в этом CSV нет данных для продолжения.',
     );
 
-  let pointValuePer001 = input.pointValuePer001;
-  if (!Number.isFinite(pointValuePer001) || (pointValuePer001 ?? 0) <= 0) {
-    pointValuePer001 = undefined;
+  const values = new Map<string, number>();
+  for (const item of instruments) {
+    const value =
+      input.pointValues?.[item.id] ??
+      (item.id === instrument.id ? input.pointValuePer001 : undefined);
+    if (value !== undefined && Number.isFinite(value) && value > 0)
+      values.set(item.id, value);
+  }
+  if (values.size < instruments.length) {
     for (const trade of [...trades].sort(
       (left, right) =>
         right.closedAt - left.closedAt || right.ticket - left.ticket,
     )) {
+      const market = byId.get(trade.instrumentId);
+      if (!market || values.has(market.id)) continue;
       const unitProfit = calculateProfit(
         trade.side,
         trade.entryPrice,
         trade.exitPrice,
-        instrument.pointSize,
+        market.pointSize,
         1,
         trade.volume,
       );
       const inferred = trade.profit / unitProfit;
       if (Number.isFinite(inferred) && inferred > 0) {
-        pointValuePer001 = inferred;
-        break;
+        values.set(market.id, inferred);
+        if (values.size === instruments.length) break;
       }
     }
   }
+  const activeInstrumentId = session.instruments
+    ? (markers.find(
+        (marker) => marker.phase === 'close' && marker.time === time,
+      )?.instrumentId ?? instrument.id)
+    : instrument.id;
   return {
     sessionId: session.id,
     instrument: { ...instrument },
+    ...(session.instruments && { instruments: session.instruments }),
     settings,
     replay: {
       time,
-      speed: 1,
+      speed: settings.speed,
       delivered: trades.length > 0 || time > startTime,
       budget: 0,
     },
     trading: {
       snapshot: {
         sessionId: session.id,
+        ...(session.instruments && { activeInstrumentId }),
         currentTime: time,
         balance: session.balance as number,
         orders: [],
@@ -156,7 +191,12 @@ export function buildRecoveredSimulation(
         pendingTradeReviews: [],
         finished: false,
       },
-      pointValuePer001: pointValuePer001 ?? 1,
+      pointValuePer001: values.get(activeInstrumentId) ?? 1,
+      ...(session.instruments && {
+        pointValues: Object.fromEntries(
+          instruments.map(({ id }) => [id, values.get(id) ?? 1]),
+        ),
+      }),
       nextTicket,
       balanceSequence,
     },

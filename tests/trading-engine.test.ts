@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import type { SimulationScheduler } from '../src/application/simulation-engine';
 import { SimulationEngine } from '../src/application/simulation-engine';
 import { TradingEngine } from '../src/application/trading-engine';
-import type { Instrument } from '../src/domain/market';
+import type { Candle, Instrument } from '../src/domain/market';
 import type {
   BalanceHistoryEntry,
   ClosedTrade,
@@ -47,7 +47,11 @@ async function approveReviews(trading: TradingEngine): Promise<void> {
   }
 }
 
-function createHarness(initialBalance = 1000, sessionId = 'session-1') {
+function createHarness(
+  initialBalance = 1000,
+  sessionId = 'session-1',
+  secondFeed?: Candle[],
+) {
   const candles = [
     { time: 100, open: 100, high: 100, low: 100, close: 100 },
     { time: 101, open: 100, high: 100, low: 99, close: 100 },
@@ -56,13 +60,15 @@ function createHarness(initialBalance = 1000, sessionId = 'session-1') {
   const frames = new Frames();
   const source = {
     async loadSeconds(
-      _datasetId: string,
+      datasetId: string,
       from: number,
       through: number,
       after?: number,
     ) {
+      const feed =
+        datasetId === 'dataset-2' && secondFeed ? secondFeed : candles;
       return {
-        candles: candles.filter(
+        candles: feed.filter(
           (candle) =>
             candle.time >= from &&
             candle.time <= through &&
@@ -98,6 +104,20 @@ function createHarness(initialBalance = 1000, sessionId = 'session-1') {
     balance: initialBalance,
     simulationStartTime: 100,
   };
+  if (secondFeed) {
+    session.instruments = [
+      instrument,
+      {
+        ...instrument,
+        id: 'instrument-2',
+        datasetId: 'dataset-2',
+        ticker: 'SECOND',
+        pointSize: 0.5,
+        firstTime: secondFeed[0].time,
+        lastTime: secondFeed[secondFeed.length - 1].time,
+      },
+    ];
+  }
   const closedTrades: ClosedTrade[] = [];
   const balanceEntries: BalanceHistoryEntry[] = [];
   const stagedReviews: PendingTradeReview[] = [];
@@ -129,7 +149,7 @@ function createHarness(initialBalance = 1000, sessionId = 'session-1') {
     async finishSession() {},
   };
   const simulation = new SimulationEngine(
-    instrument.datasetId,
+    session.instruments ?? instrument.datasetId,
     { startTime: 100, endTime: 102, speed: 1 },
     source,
     frames,
@@ -151,6 +171,188 @@ function createHarness(initialBalance = 1000, sessionId = 'session-1') {
     source,
   };
 }
+
+describe('multi-instrument trading on one clock', () => {
+  const quotes = [
+    { time: 100, open: 200, high: 200, low: 200, close: 200 },
+    { time: 101, open: 200, high: 202, low: 200, close: 202 },
+  ];
+
+  test('fills and prices background orders only on their own market', async () => {
+    const { simulation, trading, frames, closedTrades } = createHarness(
+      1000,
+      'multi',
+      quotes,
+    );
+    await simulation.start();
+    trading.placeLimit('buy', 99.5, 0.01);
+    trading.placeLimit('sell', 101, 0.01);
+    trading.selectInstrument('instrument-2');
+    trading.setPointValuePer001(3);
+    trading.openMarket('buy', 0.02);
+    trading.placeLimit('buy', 190, 0.01);
+    frames.advance(1000);
+    const orders = trading.getSnapshot().orders;
+    expect(
+      orders.map(({ ticket, status, currentPrice, profit }) => [
+        ticket,
+        status,
+        currentPrice,
+        profit,
+      ]),
+    ).toEqual([
+      [1, 'open', 100, 25],
+      [2, 'pending', 100, 0],
+      [3, 'open', 202, 24],
+      [4, 'pending', 202, 0],
+    ]);
+    trading.setPointValuePer001(2, 'instrument-1');
+    expect(trading.getSnapshot().orders.map((order) => order.profit)).toEqual([
+      10, 0, 24, 0,
+    ]);
+    trading.selectInstrument('instrument-1');
+    expect(trading.getSnapshot().currentPrice).toBe(100);
+    trading.editOrder(orders[3].id, { price: 195 });
+    expect(trading.getSnapshot().orders[3].status).toBe('pending');
+    trading.closeOrder(orders[2].id);
+    await approveReviews(trading);
+    expect(closedTrades[0]).toMatchObject({
+      sessionId: 'multi',
+      ticker: 'SECOND',
+      exitPrice: 202,
+      profit: 24,
+    });
+    expect(trading.getSnapshot().balance).toBe(1024);
+    expect(
+      trading.getSnapshot().markers.map((marker) => marker.instrumentId),
+    ).toEqual(['instrument-2', 'instrument-1', 'instrument-2']);
+    simulation.destroy();
+  });
+
+  test('queues simultaneous exits from different markets before pausing the common clock', async () => {
+    const { simulation, trading, frames, closedTrades, balanceEntries } =
+      createHarness(1000, 'multi', quotes);
+    await simulation.start();
+    trading.openMarket('buy', 0.01);
+    trading.setProtection(trading.getSnapshot().orders[0].id, 'stopLoss', 99.5);
+    trading.selectInstrument('instrument-2');
+    trading.setPointValuePer001(3);
+    trading.openMarket('buy', 0.01);
+    trading.setProtection(
+      trading.getSnapshot().orders[1].id,
+      'takeProfit',
+      201,
+    );
+    simulation.setSpeed(10_000);
+    frames.advance(1000);
+    expect(simulation.getSnapshot()).toMatchObject({
+      status: 'paused',
+      time: 101,
+    });
+    expect(trading.getSnapshot().pendingTradeReviews).toHaveLength(2);
+    await approveReviews(trading);
+    expect(
+      closedTrades.map(({ ticker, ticket, closedAt, closeReason }) => [
+        ticker,
+        ticket,
+        closedAt,
+        closeReason,
+      ]),
+    ).toEqual([
+      ['TEST', 1, 101, 'stop-loss'],
+      ['SECOND', 2, 101, 'take-profit'],
+    ]);
+    expect(
+      balanceEntries.map(({ sequence, balance }) => [sequence, balance]),
+    ).toEqual([
+      [1, 975],
+      [2, 981],
+    ]);
+    simulation.destroy();
+  });
+
+  test('settles open positions using their own last price when the feed ends early', async () => {
+    const { simulation, trading, frames, closedTrades } = createHarness(
+      1000,
+      'multi',
+      quotes,
+    );
+    await simulation.start();
+    trading.selectInstrument('instrument-2');
+    trading.openMarket('buy', 0.01);
+    frames.advance(2000);
+    await approveReviews(trading);
+    expect(closedTrades[0]).toMatchObject({
+      ticker: 'SECOND',
+      exitPrice: 202,
+      closeReason: 'simulation-end',
+      profit: 4,
+    });
+    simulation.destroy();
+  });
+
+  test('persists the selected instrument and gaps without leaking quotes or resetting point values', async () => {
+    const {
+      simulation,
+      trading,
+      session,
+      instrument,
+      history,
+      frames,
+      source,
+      closedTrades,
+    } = createHarness(1000, 'multi', [quotes[0], { ...quotes[1], time: 102 }]);
+    await simulation.start();
+    trading.selectInstrument('instrument-2');
+    trading.setPointValuePer001(3);
+    trading.openMarket('buy', 0.01);
+    frames.advance(1000);
+    expect(trading.getSnapshot().currentPrice).toBeUndefined();
+    expect(() =>
+      trading.closeOrder(trading.getSnapshot().orders[0].id),
+    ).toThrow('Нет текущей цены');
+    expect(simulation.getSnapshot().status).toBe('playing');
+    simulation.pause();
+    const cursor = simulation.exportCheckpoint();
+    const saved = await trading.checkpoint();
+    expect(saved.pointValues).toEqual({ 'instrument-1': 5, 'instrument-2': 3 });
+    expect(saved.snapshot.currentPrices).toEqual({ 'instrument-1': 100 });
+    trading.detach();
+    simulation.destroy();
+    const resumed = TradingEngine.restore(session, instrument, history, saved);
+    const replay = SimulationEngine.restore(
+      session.instruments ?? instrument.datasetId,
+      simulation.settings,
+      source,
+      cursor,
+      frames,
+    );
+    resumed.connect(replay);
+    await replay.start();
+    expect(resumed.getSnapshot().activeInstrumentId).toBe('instrument-2');
+    expect(() => resumed.openMarket('buy', 0.01)).toThrow();
+    expect(() => resumed.placeLimit('sell', 210, 0.01)).toThrow();
+    expect(() => resumed.selectInstrument('unrelated')).toThrow();
+    resumed.selectInstrument('instrument-1');
+    resumed.placeLimit('buy', 99, 0.01);
+    expect(resumed.getSnapshot().orders[1]).toMatchObject({
+      ticket: 2,
+      ticker: 'TEST',
+      currentPrice: 100,
+    });
+    expect((await resumed.checkpoint()).pointValuePer001).toBe(5);
+    replay.play();
+    frames.advance(1000);
+    await approveReviews(resumed);
+    expect(closedTrades).toHaveLength(1);
+    expect(closedTrades[0]).toMatchObject({
+      ticker: 'SECOND',
+      exitPrice: 202,
+      profit: 12,
+    });
+    replay.destroy();
+  });
+});
 
 describe('trading calculations and replay execution', () => {
   test('deletes a realized trade from live balance and markers without changing an open position or counters', async () => {

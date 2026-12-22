@@ -67,6 +67,25 @@ function historyFor(trades: readonly ClosedTrade[]): BalanceHistoryEntry[] {
 }
 
 describe('trade history filters', () => {
+  test('combines the selected instrument with dates and characteristics', () => {
+    const eur = { instrumentId: 'eur', ticker: 'EUR/USD' };
+    const setup = { characteristics: { setup: 'A' } };
+    const trades = [
+      trade(1, { ...eur, ...setup }),
+      trade(2, { ...setup }),
+      trade(3, { ...eur, ...setup }),
+      trade(4, eur),
+    ];
+    expect(filterTrades(trades, {})).toEqual(trades);
+    expect(
+      filterTrades(trades, {
+        instrumentId: eur.instrumentId,
+        openedAt: { from: start + 200 },
+        characteristics: { setup: 'A' },
+      }),
+    ).toEqual([trades[2]]);
+  });
+
   test('uses inclusive opening and closing ranges without changing the input order', () => {
     const trades = [trade(3), trade(2), trade(1)];
     expect(
@@ -381,6 +400,54 @@ describe('Custom characteristic multiselects', () => {
     }),
   ];
   const history = historyFor(trades);
+
+  test('intersects instruments with characteristics and recomputes results over the full period', () => {
+    const executions = [
+      trade(1, { profit: 100, characteristics: { setup: 'A' } }),
+      trade(2, {
+        instrumentId: 'eur',
+        ticker: 'EUR/USD',
+        profit: -50,
+        characteristics: { setup: 'A' },
+      }),
+      trade(3, {
+        instrumentId: 'eur',
+        ticker: 'EUR/USD',
+        profit: 70,
+        characteristics: { setup: 'B' },
+      }),
+      trade(4, {
+        instrumentId: 'jpy',
+        ticker: 'USD/JPY',
+        profit: 20,
+        characteristics: { setup: 'A' },
+      }),
+    ];
+    const select = (ids?: readonly string[]) =>
+      analyzeCustomTradingSession(
+        session,
+        executions,
+        historyFor(executions),
+        { setup: ['A'] },
+        ids,
+      );
+    expect(select(['eur', 'jpy'])).toMatchObject({
+      totalTrades: 2,
+      tradesPerWeek: 2,
+      wins: 1,
+      losses: 1,
+      endingBalance: 970,
+      netProfit: -30,
+      maxDrawdown: 50,
+    });
+    expect(select(['eur']).trades).toEqual([executions[1]]);
+    expect(select([])).toMatchObject({ totalTrades: 0, endingBalance: 1000 });
+    expect(select().trades).toEqual([
+      executions[0],
+      executions[1],
+      executions[3],
+    ]);
+  });
 
   test('combines selected values of one characteristic through OR', () => {
     const selected = analyzeCustomTradingSession(session, trades, history, {

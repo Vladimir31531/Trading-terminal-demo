@@ -3,6 +3,7 @@ import type { TradeCharacteristic } from '../domain/trade-characteristics';
 import {
   analyzeCustomTradingSession,
   type CharacteristicMultiFilters,
+  tradedInstruments,
 } from '../domain/trade-filters';
 import type {
   BalanceHistoryEntry,
@@ -10,6 +11,7 @@ import type {
   TradingSession,
 } from '../domain/trading';
 import { CharacteristicMultiFilter } from './CharacteristicMultiFilter';
+import { MultiValueFilter } from './MultiValueFilter';
 import { SessionSummaryView } from './SessionAnalytics';
 import { Button } from './ui/button';
 import { Label } from './ui/label';
@@ -34,6 +36,15 @@ export function CustomSessionAnalytics({
   characteristics,
 }: Props) {
   const [filters, setFilters] = useState<CharacteristicMultiFilters>({});
+  const [instrumentIds, setInstrumentIds] = useState<readonly string[]>();
+  const sessionTrades = useMemo(
+    () => trades.filter((trade) => trade.sessionId === session.id),
+    [trades, session.id],
+  );
+  const instruments = useMemo(
+    () => tradedInstruments(sessionTrades),
+    [sessionTrades],
+  );
   const activeFilters = useMemo(
     () =>
       Object.fromEntries(
@@ -50,8 +61,9 @@ export function CustomSessionAnalytics({
         trades,
         balanceHistory,
         activeFilters,
+        instrumentIds,
       ),
-    [session, trades, balanceHistory, activeFilters],
+    [session, trades, balanceHistory, activeFilters, instrumentIds],
   );
   const knownValues = useMemo(
     () =>
@@ -60,20 +72,18 @@ export function CustomSessionAnalytics({
           item.id,
           [
             ...new Set(
-              trades
-                .filter((trade) => trade.sessionId === session.id)
+              sessionTrades
                 .map((trade) => trade.characteristics?.[item.id])
                 .filter((value): value is string => value !== undefined),
             ),
           ],
         ]),
       ),
-    [characteristics, trades, session.id],
+    [characteristics, sessionTrades],
   );
-  const totalTrades = trades.filter(
-    (trade) => trade.sessionId === session.id,
-  ).length;
-  const hasFilters = Object.keys(activeFilters).length > 0;
+  const totalTrades = sessionTrades.length;
+  const hasFilters =
+    instrumentIds !== undefined || Object.keys(activeFilters).length > 0;
 
   function changeFilter(
     id: string,
@@ -99,11 +109,11 @@ export function CustomSessionAnalytics({
               Аналитика по характеристикам
             </h3>
             <p className="text-xs text-muted-foreground">
-              Выберите одно или несколько значений каждой характеристики.
-              Значения внутри одной характеристики объединяются через «или»,
-              разные характеристики — через «и». «Все значения» снимает
-              ограничение, отсутствие отметок даёт пустую выборку. Пункт «- (без
-              значения)» включает сделки без заполненного значения.
+              Выберите инструменты и значения характеристик. Значения одного
+              фильтра объединяются через «или», разные фильтры — через «и». «Все
+              значения» снимает ограничение, отсутствие отметок даёт пустую
+              выборку. Пункт «- (без значения)» включает сделки без заполненного
+              значения.
             </p>
           </div>
           <Button
@@ -111,33 +121,45 @@ export function CustomSessionAnalytics({
             size="sm"
             variant="outline"
             disabled={!hasFilters}
-            onClick={() => setFilters({})}
+            onClick={() => {
+              setFilters({});
+              setInstrumentIds(undefined);
+            }}
           >
             Сбросить фильтры Custom
           </Button>
         </div>
-        {characteristics.length ? (
-          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-            {characteristics.map((characteristic) => (
-              <div key={characteristic.id} className="grid content-start gap-2">
-                <Label htmlFor={`custom-characteristic-${characteristic.id}`}>
-                  {characteristic.name}
-                </Label>
-                <CharacteristicMultiFilter
-                  characteristic={characteristic}
-                  idPrefix="custom-characteristic"
-                  value={activeFilters[characteristic.id]}
-                  knownValues={knownValues.get(characteristic.id)}
-                  onChange={(value) => changeFilter(characteristic.id, value)}
-                />
-              </div>
-            ))}
+        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+          <div className="grid content-start gap-2">
+            <Label htmlFor="custom-instrument">Инструмент</Label>
+            <MultiValueFilter
+              id="custom-instrument"
+              name="Инструмент"
+              options={[...instruments.keys()]}
+              optionLabel={(id) => instruments.get(id) ?? id}
+              value={instrumentIds}
+              onChange={setInstrumentIds}
+            />
           </div>
-        ) : (
+          {characteristics.map((characteristic) => (
+            <div key={characteristic.id} className="grid content-start gap-2">
+              <Label htmlFor={`custom-characteristic-${characteristic.id}`}>
+                {characteristic.name}
+              </Label>
+              <CharacteristicMultiFilter
+                characteristic={characteristic}
+                idPrefix="custom-characteristic"
+                value={activeFilters[characteristic.id]}
+                knownValues={knownValues.get(characteristic.id)}
+                onChange={(value) => changeFilter(characteristic.id, value)}
+              />
+            </div>
+          ))}
+        </div>
+        {!characteristics.length && (
           <p className="text-sm text-muted-foreground">
             Характеристики пока не созданы. Добавьте их во вкладке
-            «Характеристики сделок» на странице торговых сессий. Сейчас показаны
-            все сделки этой сессии.
+            «Характеристики сделок» на странице торговых сессий.
           </p>
         )}
         <p className="text-xs font-medium tabular-nums" aria-live="polite">
@@ -177,7 +199,7 @@ export function CustomSessionAnalytics({
           className="rounded-md border border-dashed p-4 text-sm text-muted-foreground"
         >
           {totalTrades
-            ? 'По выбранным характеристикам сделок нет. Измените значения или сбросьте фильтры.'
+            ? 'По выбранным фильтрам сделок нет. Измените значения или сбросьте фильтры.'
             : 'В этой сессии пока нет закрытых сделок.'}
         </p>
       )}

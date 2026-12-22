@@ -42,6 +42,7 @@ import type {
 } from './domain/saved-simulation';
 import {
   type SimulationSettings,
+  validateSimulationInstruments,
   validateSimulationSettings,
 } from './domain/simulation';
 import {
@@ -111,30 +112,44 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
     [selectedId, pointValues],
   );
   const selected = instruments.find((item) => item.id === selectedId);
+  const inSession = (id: string) =>
+    simulation?.instruments?.some((item) => item.id === id) ?? false;
   const activeSimulation =
-    simulation?.datasetId === selected?.datasetId ? simulation : undefined;
+    simulation &&
+    selected &&
+    (simulation.datasetId === selected.datasetId || inSession(selected.id))
+      ? simulation
+      : undefined;
   const activeTrading = activeSimulation ? trading : undefined;
   const restoreSpeed = useSimulationShortcuts(activeSimulation, sessionBusy);
   const savedForInstrument = savedSimulations.find(
-    (saved) => saved.instrument.id === selectedId,
+    (saved) =>
+      saved.instrument.id === selectedId ||
+      saved.instruments?.some((item) => item.id === selectedId),
   );
-  const chartRepository = useMemo(
+  const simulationRepository = useMemo(
     () =>
       activeSimulation && activeTrading
-        ? withSimulationDrawings(marketRepository, drawingSeed, {
-            load: () =>
-              tradingHistory.loadSessionDrawings(
-                activeTrading.getSnapshot().sessionId,
-              ),
-            save: (json) =>
-              tradingHistory.saveSessionDrawings(
-                activeTrading.getSnapshot().sessionId,
-                json,
-              ),
-          })
-        : marketRepository,
+        ? withSimulationDrawings(
+            marketRepository,
+            drawingSeed,
+            {
+              load: () =>
+                tradingHistory.loadSessionDrawings(
+                  activeTrading.getSnapshot().sessionId,
+                ),
+              save: (json) =>
+                tradingHistory.saveSessionDrawings(
+                  activeTrading.getSnapshot().sessionId,
+                  json,
+                ),
+            },
+            Boolean(activeSimulation.instruments),
+          )
+        : undefined,
     [activeSimulation, activeTrading, drawingSeed],
   );
+  const chartRepository = simulationRepository ?? marketRepository;
 
   useEffect(
     () => () => {
@@ -155,7 +170,7 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
     [],
   );
   useEffect(() => {
-    if (simulation && simulation.datasetId !== selected?.datasetId) {
+    if (simulation && !activeSimulation) {
       simulation.pause();
       void (async () => {
         await trading?.finish(simulation.getSnapshot().time);
@@ -170,22 +185,29 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
         setTrading((current) => (current === trading ? undefined : current));
       })();
     }
-  }, [simulation, selected?.datasetId, trading]);
+  }, [simulation, activeSimulation, trading]);
 
   async function startSimulation(
     settings: SimulationSettings,
     initialBalance: number,
+    participants: Instrument[],
   ): Promise<void> {
-    if (!selected) return;
+    validateSimulationInstruments(settings, participants);
     validateInitialBalance(initialBalance);
-    const initialPointValue = Number(pointValue);
-    if (!Number.isFinite(initialPointValue) || initialPointValue <= 0)
-      throw new Error('Цена пункта должна быть числом больше нуля.');
+    const primary = participants[0];
+    const sharedClock =
+      participants.length > 1 ||
+      settings.startTime < primary.firstTime ||
+      settings.endTime > primary.lastTime;
     const session: TradingSession = {
       id: crypto.randomUUID(),
-      instrumentId: selected.id,
-      datasetId: selected.datasetId,
-      ticker: selected.ticker,
+      instrumentId: primary.id,
+      datasetId: primary.datasetId,
+      ticker: primary.ticker,
+      ...(sharedClock && {
+        instruments: participants,
+        simulationSettings: settings,
+      }),
       startedAt: Date.now(),
       tradeCount: 0,
       totalProfit: 0,
@@ -193,13 +215,16 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
       balance: initialBalance,
       simulationStartTime: settings.startTime,
     };
+    const nextTrading = new TradingEngine(session, primary, tradingHistory);
+    for (const { id } of participants) {
+      const value = Number(pointValues.get(id) ?? loadPointValue(id));
+      nextTrading.setPointValuePer001(value, id);
+    }
     const next = new SimulationEngine(
-      selected.datasetId,
+      session.instruments ?? primary.datasetId,
       settings,
       marketRepository,
     );
-    const nextTrading = new TradingEngine(session, selected, tradingHistory);
-    nextTrading.setPointValuePer001(initialPointValue);
     try {
       await tradingHistory.startSession(session);
     } catch (cause) {
@@ -210,7 +235,8 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
     simulation?.destroy();
     setSessionError(undefined);
     setDrawingSeed(undefined);
-    setSimulationInstrument(selected);
+    setSelectedId(primary.id);
+    setSimulationInstrument(primary);
     setTrading(nextTrading);
     setSimulation(next);
     next.start();
@@ -238,8 +264,8 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
       restoreSpeed();
       simulation?.pause();
       const drawings = chart.current?.exportDrawings();
-      if (drawings !== undefined && simulationInstrument)
-        await chartRepository.saveDrawings(simulationInstrument.id, drawings);
+      if (drawings !== undefined && selected)
+        await chartRepository.saveDrawings(selected.id, drawings);
       await trading?.finish(simulation?.getSnapshot().time);
       const persistenceError = trading?.getSnapshot().error;
       if (persistenceError) throw new Error(persistenceError);
@@ -263,6 +289,8 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
       !simulation ||
       !trading ||
       !simulationInstrument ||
+      !selected ||
+      !simulationRepository ||
       sessionOperation.current
     )
       return false;
@@ -277,9 +305,9 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
       );
       const drawings =
         chart.current?.exportDrawings() ??
-        (await chartRepository.loadDrawings(simulationInstrument.id));
+        (await simulationRepository.loadDrawings(selected.id));
       if (drawings !== undefined)
-        await chartRepository.saveDrawings(simulationInstrument.id, drawings);
+        await simulationRepository.saveDrawings(selected.id, drawings);
       if (finished) {
         await trading.finish(simulation.getSnapshot().time);
         const persistenceError = trading.getSnapshot().error;
@@ -289,20 +317,23 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
         const tradingState = await trading.checkpoint();
         const sessionId = tradingState.snapshot.sessionId;
         const savedAt = Date.now();
+        const participants = simulation.instruments?.slice();
         await tradingHistory.saveSimulation({
           sessionId,
           instrument: simulationInstrument,
+          instruments: participants,
           settings: { ...simulation.settings },
           replay,
           trading: tradingState,
           timeframe,
           tradeVolume,
-          drawings,
+          drawings: simulationRepository.exportSessionDrawings(),
           savedAt,
         });
         setSavedSimulations((current) => [
           {
             sessionId,
+            instruments: participants,
             instrument: {
               id: simulationInstrument.id,
               ticker: simulationInstrument.ticker,
@@ -341,6 +372,16 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
       (nextPage === page && instrumentId === selectedId)
     )
       return;
+    if (
+      nextPage === 'chart' &&
+      trading &&
+      instrumentId &&
+      inSession(instrumentId)
+    ) {
+      trading.selectInstrument(instrumentId);
+      setSelectedId(instrumentId);
+      return;
+    }
     if (simulation && !(await suspendSimulation())) return;
     setSelectedId(instrumentId);
     setPage(nextPage);
@@ -358,7 +399,9 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
       !trading.getSnapshot().finished
     ) {
       simulation.pause();
-      setSelectedId(simulationInstrument?.id);
+      setSelectedId(
+        trading.getSnapshot().activeInstrumentId ?? simulationInstrument?.id,
+      );
       setPage('chart');
       return;
     }
@@ -390,20 +433,24 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
         }
         saved = candidate.saved;
       }
-      const savedInstrumentId = saved.instrument.id;
-      const instrument = items.find((item) => item.id === savedInstrumentId);
-      if (!instrument || instrument.datasetId !== saved.instrument.datasetId)
-        throw new Error(
-          'Не удалось продолжить симуляцию: инструмент удалён или его CSV был заменён.',
-        );
-      validateSimulationSettings(saved.settings, instrument);
+      const participants = saved.instruments ?? [saved.instrument];
+      for (const participant of participants) {
+        const item = items.find((item) => item.id === participant.id);
+        if (!item || item.datasetId !== participant.datasetId)
+          throw new Error(
+            `Не удалось продолжить симуляцию. Инструмент ${participant.ticker} удалён или его CSV был заменён.`,
+          );
+      }
+      if (saved.instruments)
+        validateSimulationInstruments(saved.settings, participants);
+      else validateSimulationSettings(saved.settings, saved.instrument);
       if (saved.trading.snapshot.currentTime !== saved.replay.time)
         throw new Error(
           'Сохранённые время симуляции и состояние торговли не совпадают.',
         );
       saved = await hydrateRestoredTradingQuote(saved, marketRepository);
       next = SimulationEngine.restore(
-        instrument.datasetId,
+        saved.instruments ?? saved.instrument.datasetId,
         saved.settings,
         marketRepository,
         saved.replay,
@@ -423,15 +470,20 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
       await tradingHistory.claimSavedSimulation(sessionId, saved.savedAt);
       nextTrading.connect(next);
       setInstruments(items);
-      setSelectedId(instrument.id);
+      setSelectedId(
+        saved.trading.snapshot.activeInstrumentId ?? saved.instrument.id,
+      );
       setTimeframe(saved.timeframe);
       setTradeVolume(saved.tradeVolume);
-      setPointValues((current) =>
-        new Map(current).set(
-          instrument.id,
-          String(saved.trading.pointValuePer001),
-        ),
-      );
+      const values = saved.trading.pointValues ?? {
+        [saved.instrument.id]: saved.trading.pointValuePer001,
+      };
+      setPointValues((current) => {
+        const updated = new Map(current);
+        for (const [id, value] of Object.entries(values))
+          updated.set(id, String(value));
+        return updated;
+      });
       setDrawingSeed(saved.drawings);
       setSimulationInstrument(saved.instrument);
       setTrading(nextTrading);
@@ -633,7 +685,15 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
                       }
                     >
                       <span className="instrument-icon">
-                        <ChartCandlestick size={15} strokeWidth={1.5} />
+                        {inSession(instrument.id) ? (
+                          <Play
+                            size={13}
+                            fill="currentColor"
+                            aria-label="В симуляции"
+                          />
+                        ) : (
+                          <ChartCandlestick size={15} strokeWidth={1.5} />
+                        )}
                       </span>
                       <span className="instrument-copy">
                         <strong>{instrument.ticker}</strong>
@@ -648,6 +708,7 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
                       size="icon-xs"
                       aria-label={`Редактировать ${instrument.ticker}`}
                       title="Редактировать инструмент"
+                      disabled={inSession(instrument.id)}
                       onClick={() => openImport(instrument)}
                     >
                       <Pencil size={13} />
@@ -658,6 +719,7 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
                       size="icon-xs"
                       aria-label={`Удалить ${instrument.ticker}`}
                       title="Удалить инструмент"
+                      disabled={inSession(instrument.id)}
                       onClick={() => setDeletingInstrument(instrument)}
                     >
                       <Trash2 size={13} />
@@ -920,13 +982,15 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
         onOpenChange={setDialogOpen}
         instrument={editingInstrument}
         repository={marketRepository}
-        onSaved={refresh}
+        onSaved={(id) => refresh(simulation?.instruments ? selectedId : id)}
       />
       {selected && (
         <SimulationDialog
           key={selected.datasetId}
           open={simulationDialogOpen && !activeSimulation}
           instrument={selected}
+          instruments={instruments}
+          repository={marketRepository}
           onOpenChange={setSimulationDialogOpen}
           onStart={startSimulation}
         />

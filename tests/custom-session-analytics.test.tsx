@@ -56,6 +56,8 @@ describe('custom session result statistics', () => {
     expect(html).toContain('Убыточные сделки');
     expect(html).toContain('Безубыточные сделки');
     expect(html).toContain('Характеристики пока не созданы');
+    expect(html).toContain('aria-label="Фильтр: Инструмент"');
+    expect(html).toContain('id="custom-instrument"');
     expect(html).toContain('Gross Profit');
     expect(html).toContain('Результат по месяцам, USD');
   });

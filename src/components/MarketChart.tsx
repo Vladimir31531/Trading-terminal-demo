@@ -81,6 +81,10 @@ export function MarketChart({
     getTradingSnapshot,
     getTradingSnapshot,
   );
+  const outsideHistory =
+    Boolean(simulation?.instruments) &&
+    (tradingState.currentTime < instrument.firstTime ||
+      tradingState.currentTime > Math.ceil(instrument.lastTime));
   const state = useMarketChart(
     instrument,
     timeframe,
@@ -177,7 +181,9 @@ export function MarketChart({
     >
       <div className="chart-details">
         <div className="chart-ohlc">
-          {state.candle ? (
+          {outsideHistory ? (
+            <span className="text-muted-foreground">Нет котировок</span>
+          ) : state.candle ? (
             (['open', 'high', 'low', 'close'] as const).map((key, index) => (
               <span key={key}>
                 <span className="ohlc-label">
@@ -199,7 +205,7 @@ export function MarketChart({
               : 'Начало доступной истории'
           }
         >
-          {state.loadingOlder ? (
+          {outsideHistory ? null : state.loadingOlder ? (
             <>
               <LoaderCircle className="size-3 animate-spin" /> История
             </>
@@ -211,6 +217,7 @@ export function MarketChart({
       <div className="chart-workspace">
         <div
           className="drawing-toolbar"
+          inert={outsideHistory}
           role="toolbar"
           aria-label="Инструменты графика"
         >
@@ -311,38 +318,43 @@ export function MarketChart({
             </>
           )}
         </div>
-        <div ref={state.container} className="chart-canvas">
+        <div
+          ref={state.container}
+          className={outsideHistory ? 'chart-canvas invisible' : 'chart-canvas'}
+        >
           <TradeHistoryOverlay layout={state.tradeHistoryLayout} />
           {trading && (
             <fieldset
               className="trading-chart-overlay"
               aria-label="Уровни ордеров"
             >
-              {tradingState.orders.map((order) => (
-                <Fragment key={order.id}>
-                  {tradeLevel(
-                    order,
-                    'entry',
-                    order.price,
-                    `${order.side.toUpperCase()} ${order.kind === 'limit' ? 'limit' : 'market'} ${numberFormat.format(order.volume)} @ ${numberFormat.format(order.price)}`,
-                  )}
-                  {tradeLevel(
-                    order,
-                    'stopLoss',
-                    order.stopLoss,
-                    `STOP LOSS ${numberFormat.format(order.stopLoss ?? 0)}`,
-                  )}
-                  {tradeLevel(
-                    order,
-                    'takeProfit',
-                    order.takeProfit,
-                    `TAKE PROFIT ${numberFormat.format(order.takeProfit ?? 0)}`,
-                  )}
-                </Fragment>
-              ))}
+              {tradingState.orders
+                .filter((order) => order.instrumentId === instrument.id)
+                .map((order) => (
+                  <Fragment key={order.id}>
+                    {tradeLevel(
+                      order,
+                      'entry',
+                      order.price,
+                      `${order.side.toUpperCase()} ${order.kind === 'limit' ? 'limit' : 'market'} ${numberFormat.format(order.volume)} @ ${numberFormat.format(order.price)}`,
+                    )}
+                    {tradeLevel(
+                      order,
+                      'stopLoss',
+                      order.stopLoss,
+                      `STOP LOSS ${numberFormat.format(order.stopLoss ?? 0)}`,
+                    )}
+                    {tradeLevel(
+                      order,
+                      'takeProfit',
+                      order.takeProfit,
+                      `TAKE PROFIT ${numberFormat.format(order.takeProfit ?? 0)}`,
+                    )}
+                  </Fragment>
+                ))}
             </fieldset>
           )}
-          {state.tradeMenu && (
+          {state.tradeMenu && tradingState.currentPrice !== undefined && (
             <div
               className="trade-context-menu"
               role="menu"
@@ -380,9 +392,15 @@ export function MarketChart({
             </Button>
           </div>
         )}
-        {!state.loading && !state.error && state.loadedCount === 0 && (
-          <div className="chart-loading">В этом файле нет свечей.</div>
-        )}
+        {!state.loading &&
+          !state.error &&
+          (outsideHistory || state.loadedCount === 0) && (
+            <div className="chart-loading">
+              {simulation
+                ? 'Для этого инструмента сейчас нет котировок.'
+                : 'В этом файле нет свечей.'}
+            </div>
+          )}
         {state.tool && (
           <div className="drawing-hint">
             {state.tool === 'rectangle'

@@ -75,7 +75,7 @@ export function TradingControls({
       <Button
         className="trade-buy"
         size="sm"
-        disabled={snapshot.finished}
+        disabled={snapshot.finished || snapshot.currentPrice === undefined}
         onClick={() => open('buy')}
       >
         BUY
@@ -83,7 +83,7 @@ export function TradingControls({
       <Button
         className="trade-sell"
         size="sm"
-        disabled={snapshot.finished}
+        disabled={snapshot.finished || snapshot.currentPrice === undefined}
         onClick={() => open('sell')}
       >
         SELL

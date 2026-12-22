@@ -1,3 +1,6 @@
+import type { Instrument } from './market';
+import type { SimulationSettings } from './simulation';
+
 export type TradeSide = 'buy' | 'sell';
 export type TradeKind = 'market' | 'limit';
 export type TradeStatus = 'pending' | 'open';
@@ -63,6 +66,9 @@ export interface TradingSession {
   instrumentId: string;
   datasetId: string;
   ticker: string;
+  /** Full selection including the primary instrument. Absent in legacy sessions. */
+  instruments?: Instrument[];
+  simulationSettings?: SimulationSettings;
   startedAt: number;
   endedAt?: number;
   tradeCount: number;
@@ -99,6 +105,9 @@ export interface TradingSnapshot {
   currentTime: number;
   balance: number;
   currentPrice?: number;
+  activeInstrumentId?: string;
+  /** Quotes at currentTime keyed by instrument ID. A gap has no entry. */
+  currentPrices?: Record<string, number>;
   orders: TradeOrder[];
   markers: TradeMarker[];
   /** Absent in checkpoints created before trade characteristics were introduced. */
@@ -110,6 +119,7 @@ export interface TradingSnapshot {
 export interface TradingCheckpoint {
   snapshot: TradingSnapshot;
   pointValuePer001: number;
+  pointValues?: Record<string, number>;
   nextTicket: number;
   balanceSequence: number;
 }
@@ -117,6 +127,7 @@ export interface TradingCheckpoint {
 export interface TradeMarker {
   id: string;
   orderId: string;
+  instrumentId?: string;
   phase: 'open' | 'close';
   time: number;
   price: number;

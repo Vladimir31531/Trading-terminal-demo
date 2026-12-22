@@ -35,7 +35,7 @@ export function validateSimulationSpeed(speed: number): void {
 
 export function validateSimulationSettings(
   settings: SimulationSettings,
-  instrument: Pick<Instrument, 'firstTime' | 'lastTime'>,
+  instrument?: Pick<Instrument, 'firstTime' | 'lastTime'>,
 ): void {
   if (
     !Number.isFinite(settings.startTime) ||
@@ -47,11 +47,47 @@ export function validateSimulationSettings(
   if (settings.endTime <= settings.startTime)
     throw new Error('Конец симуляции должен быть позже её начала.');
   if (
-    settings.startTime < instrument.firstTime ||
-    settings.endTime > instrument.lastTime
+    instrument &&
+    (settings.startTime < instrument.firstTime ||
+      settings.endTime > instrument.lastTime)
   )
     throw new Error('Период симуляции должен находиться в доступной истории.');
   validateSimulationSpeed(settings.speed);
+}
+
+export function overlapsSimulation(
+  instrument: Pick<Instrument, 'firstTime' | 'lastTime'>,
+  period: Pick<SimulationSettings, 'startTime' | 'endTime'>,
+): boolean {
+  return (
+    instrument.firstTime <= period.endTime &&
+    instrument.lastTime >= period.startTime
+  );
+}
+
+export function validateSimulationInstruments(
+  settings: SimulationSettings,
+  instruments: readonly Instrument[],
+): void {
+  validateSimulationSettings(settings);
+  if (
+    !Number.isSafeInteger(settings.startTime) ||
+    !Number.isSafeInteger(settings.endTime)
+  )
+    throw new Error('Укажите период с точностью до секунды.');
+  if (!instruments.length) throw new Error('Выберите хотя бы один инструмент.');
+  if (
+    new Set(instruments.map((item) => item.id)).size !== instruments.length ||
+    new Set(instruments.map((item) => item.datasetId)).size !==
+      instruments.length
+  )
+    throw new Error('Инструменты симуляции не должны повторяться.');
+  for (const instrument of instruments) {
+    if (!overlapsSimulation(instrument, settings))
+      throw new Error(
+        `У ${instrument.ticker} нет истории в выбранном периоде.`,
+      );
+  }
 }
 
 /** Only seconds already delivered by replay may contribute to the active bar. */

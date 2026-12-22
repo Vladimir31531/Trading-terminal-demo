@@ -29,6 +29,30 @@ function setup() {
 }
 
 describe('simulation drawing storage', () => {
+  test('keeps each chart separate across switches, resume and removing one chart’s lines', async () => {
+    const { repository } = setup();
+    const first = withSimulationDrawings(
+      repository,
+      undefined,
+      undefined,
+      true,
+    );
+    await first.saveDrawings('gold', sessionDrawings);
+    expect(await first.loadDrawings('oil')).toBeUndefined();
+    await first.saveDrawings('oil', historicalDrawings);
+    const resumed = withSimulationDrawings(
+      repository,
+      first.exportSessionDrawings(),
+      undefined,
+      true,
+    );
+    expect(await resumed.loadDrawings('gold')).toBe(sessionDrawings);
+    expect(await resumed.loadDrawings('oil')).toBe(historicalDrawings);
+    await resumed.saveDrawings('oil', '[]');
+    expect(await resumed.loadDrawings('oil')).toBe('[]');
+    expect(await resumed.loadDrawings('gold')).toBe(sessionDrawings);
+  });
+
   test('persists edits outside a replay checkpoint and reloads them after reopening the same session', async () => {
     const { repository, loadDrawings, saveDrawings } = setup();
     let stored: string | undefined;

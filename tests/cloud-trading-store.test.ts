@@ -216,6 +216,34 @@ describe('cloud trading history request validation', () => {
     ).rejects.toMatchObject({ status: 400 });
   });
 
+  test('rejects duplicates, mismatched primary markets and disjoint periods before SQL', async () => {
+    const { instrument, settings } = checkpoint();
+    const other = { ...instrument, id: 'silver', datasetId: 'silver-csv' };
+    for (const instruments of [
+      [],
+      [instrument, instrument],
+      [other, instrument],
+      [
+        instrument,
+        {
+          ...other,
+          firstTime: settings.endTime + 1,
+          lastTime: settings.endTime + 2,
+        },
+      ],
+    ]) {
+      await expect(
+        handleHistory(
+          post('startSession', [
+            { ...session, instruments, simulationSettings: settings },
+          ]),
+          disconnected,
+          'owner',
+        ),
+      ).rejects.toMatchObject({ status: 400 });
+    }
+  });
+
   test('rejects oversized migration batches and JSON requests', async () => {
     await expect(
       handleHistory(
@@ -434,12 +462,12 @@ integration('cloud trading history PostgreSQL transactions', () => {
     owners.push(owner);
     return { owner, store: new PostgresTradingStore(sql, owner) };
   }
-  async function recoveryMarket(owner: string, rows = 101) {
+  async function recoveryMarket(owner: string, rows = 101, source = session) {
     const market = new PostgresMarketStore(sql, owner);
     const job = await market.beginImport({
-      id: session.instrumentId,
-      datasetId: session.datasetId,
-      ticker: session.ticker,
+      id: source.instrumentId,
+      datasetId: source.datasetId,
+      ticker: source.ticker,
       fileName: 'recovery.csv',
       fileSize: 1024,
       pointSize: 0.1,
@@ -457,6 +485,26 @@ integration('cloud trading history PostgreSQL transactions', () => {
     );
     const instrument = await market.finishImport(job.id);
     return { market, instrument };
+  }
+  async function multiMarket() {
+    const { owner, store } = client();
+    const { market, instrument: gold } = await recoveryMarket(owner, 21);
+    const { instrument: silver } = await recoveryMarket(owner, 101, {
+      ...session,
+      instrumentId: 'silver',
+      datasetId: 'silver-csv',
+      ticker: 'XAG/USD',
+    });
+    const settings = { startTime: 90, endTime: 190, speed: 10 };
+    const instruments = [gold, silver];
+    const multi = {
+      ...session,
+      instruments,
+      simulationStartTime: settings.startTime,
+      simulationSettings: settings,
+    };
+    await store.startSession(multi);
+    return { owner, store, market, gold, silver, settings, instruments, multi };
   }
   async function recoveryFixture(changes: Partial<TradingSession> = {}) {
     const { owner, store } = client();
@@ -1068,6 +1116,132 @@ integration('cloud trading history PostgreSQL transactions', () => {
     const preview = await store.previewRecovery(session.id);
     expect(preview.saved.trading.pointValuePer001).toBe(2.75);
     expect(await store.getSavedSimulation(session.id)).toBeUndefined();
+  });
+
+  test('round-trips a multi-market checkpoint in a partial interval, projecting only selected IDs and tickers', async () => {
+    const { store, gold, silver, settings, instruments } = await multiMarket();
+    const saved: SavedSimulation = {
+      ...checkpoint(),
+      instrument: gold,
+      instruments,
+      settings,
+    };
+    const { snapshot } = saved.trading;
+    snapshot.activeInstrumentId = gold.id;
+    snapshot.currentPrices = { silver: 4000.5 };
+    saved.trading.pointValues = { gold: 1, silver: 2.5 };
+    snapshot.orders = instruments.map((item, index) => ({
+      id: `limit-${item.id}`,
+      ticket: index + 1,
+      instrumentId: item.id,
+      ticker: item.ticker,
+      side: 'buy',
+      kind: 'limit',
+      status: 'pending',
+      volume: 0.01,
+      price: 3990,
+      currentPrice: 4000.5,
+      profit: 0,
+      placedAt: 110,
+    }));
+    await store.saveSimulation(saved);
+    expect(await store.getSavedSimulation(session.id)).toEqual(saved);
+    expect((await store.list('checkpoints', undefined, null)).items).toEqual([
+      {
+        sessionId: session.id,
+        savedAt: saved.savedAt,
+        instrument: {
+          id: gold.id,
+          ticker: gold.ticker,
+          datasetId: gold.datasetId,
+        },
+        instruments: instruments.map(({ id, ticker, datasetId }) => ({
+          id,
+          ticker,
+          datasetId,
+        })),
+        replay: { time: 121 },
+      },
+    ]);
+    const foreignOrder = structuredClone(saved);
+    foreignOrder.trading.snapshot.orders[1].instrumentId = 'foreign';
+    const stalePrice = structuredClone(saved);
+    stalePrice.trading.snapshot.currentPrices = { gold: 4001 };
+    stalePrice.trading.snapshot.currentPrice = 4001;
+    const foreignCsv = {
+      ...saved,
+      instruments: [gold, { ...silver, datasetId: 'another' }],
+    };
+    for (const invalid of [foreignOrder, stalePrice, foreignCsv]) {
+      expect(await rejected(store.saveSimulation(invalid))).toMatchObject({
+        status: 400,
+      });
+    }
+    expect(await store.getSavedSimulation(session.id)).toEqual(saved);
+  });
+
+  test('recovers one shared account across markets with instrument-scoped markers and point values', async () => {
+    const { owner, store, silver, settings, instruments } = await multiMarket();
+    const goldTrade = review(1, 5);
+    goldTrade.trade.closedAt = 120;
+    goldTrade.balanceEntry.time = 120;
+    const silverTrade = review(2, -3);
+    silverTrade.trade.instrumentId = silver.id;
+    silverTrade.trade.ticker = silver.ticker;
+    for (const pending of [goldTrade, silverTrade]) {
+      await store.stageClosedTrade(pending);
+      await store.saveClosedTrade(pending.trade, pending.balanceEntry);
+    }
+    await sql`INSERT INTO terminal_preferences (owner_id,point_values) VALUES (${owner},${{ silver: '2.75' }}::jsonb)`;
+    const preview = await store.previewRecovery(session.id);
+    expect(preview.saved).toMatchObject({
+      instruments,
+      settings,
+      replay: { time: 122, speed: 10 },
+      trading: {
+        nextTicket: 3,
+        balanceSequence: 2,
+        pointValuePer001: 2.75,
+        pointValues: { gold: 0.5, silver: 2.75 },
+        snapshot: {
+          activeInstrumentId: silver.id,
+          currentTime: 122,
+          balance: 1002,
+        },
+      },
+    });
+    expect(
+      preview.saved.trading.snapshot.markers.map((item) => item.instrumentId),
+    ).toEqual(['gold', 'gold', 'silver', 'silver']);
+    const recovered = await store.recoverSession(
+      session.id,
+      recoveryExpected(preview),
+    );
+    expect(await store.getSavedSimulation(session.id)).toEqual(recovered.saved);
+    expect(await store.getSession(session.id)).toMatchObject({
+      tradeCount: 2,
+      totalProfit: 2,
+      balance: 1002,
+    });
+  });
+
+  test('rejects another owner, non-member executions and recovery after a secondary CSV disappears', async () => {
+    const { store, market, silver, multi } = await multiMarket();
+    expect(await rejected(client().store.startSession(multi))).toMatchObject({
+      status: 409,
+    });
+    const outside = review();
+    outside.trade.instrumentId = 'foreign';
+    expect(await rejected(store.stageClosedTrade(outside))).toMatchObject({
+      status: 400,
+    });
+    await market.deleteInstrument(silver.id);
+    expect(await rejected(store.previewRecovery(session.id))).toMatchObject({
+      status: 409,
+    });
+    expect(await store.getSavedSimulation(session.id)).toBeUndefined();
+    expect((await store.list('reviews', undefined, null)).items).toEqual([]);
+    expect(await store.getSession(session.id)).toEqual(multi);
   });
 
   test('edits a recorded trade review without changing execution, balances or saved simulation', async () => {

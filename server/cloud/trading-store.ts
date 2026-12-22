@@ -1,11 +1,15 @@
 import type { SQL } from 'bun';
-import { TIMEFRAMES } from '../../src/domain/market';
+import { type Instrument, TIMEFRAMES } from '../../src/domain/market';
 import type {
   SavedSimulation,
   SessionRecovery,
 } from '../../src/domain/saved-simulation';
 import { buildRecoveredSimulation } from '../../src/domain/session-recovery';
-import { validateSimulationSettings } from '../../src/domain/simulation';
+import {
+  type SimulationSettings,
+  validateSimulationInstruments,
+  validateSimulationSettings,
+} from '../../src/domain/simulation';
 import {
   normalizeTradeCharacteristic,
   type TradeCharacteristic,
@@ -108,6 +112,91 @@ function drawingsValue(value: unknown): string {
   return value;
 }
 
+function instrumentValue(value: unknown): Instrument {
+  const instrument = object(value);
+  id(instrument.id);
+  id(instrument.datasetId);
+  check(
+    finite(instrument.firstTime) &&
+      finite(instrument.lastTime) &&
+      instrument.firstTime <= instrument.lastTime &&
+      finite(instrument.pointSize) &&
+      instrument.pointSize > 0,
+    'Некорректный инструмент сохранения.',
+  );
+  return instrument as unknown as Instrument;
+}
+
+function simulationInstruments(
+  value: unknown,
+  settings: Document,
+  primaryId: string,
+  datasetId: string,
+): Instrument[] {
+  check(Array.isArray(value), 'Некорректный список инструментов симуляции.');
+  const instruments = value.map(instrumentValue);
+  check(
+    instruments[0]?.id === primaryId &&
+      instruments[0]?.datasetId === datasetId &&
+      instruments.every(
+        ({ ticker }) => typeof ticker === 'string' && ticker.trim(),
+      ),
+    'Инструменты не соответствуют торговой сессии.',
+  );
+  try {
+    validateSimulationInstruments(
+      settings as unknown as SimulationSettings,
+      instruments,
+    );
+  } catch (cause) {
+    throw new HttpError(
+      400,
+      cause instanceof Error
+        ? cause.message
+        : 'Некорректные параметры симуляции.',
+    );
+  }
+  return instruments;
+}
+
+function matchesSession(
+  session: TradingSession,
+  saved: SavedSimulation,
+): boolean {
+  if (
+    session.instrumentId !== saved.instrument.id ||
+    session.datasetId !== saved.instrument.datasetId
+  )
+    return false;
+  if (!session.instruments) return !saved.instruments;
+  return (
+    session.simulationSettings?.startTime === saved.settings.startTime &&
+    session.simulationSettings.endTime === saved.settings.endTime &&
+    session.instruments.length === saved.instruments?.length &&
+    session.instruments.every((item, index) => {
+      const other = saved.instruments?.[index];
+      return (
+        other?.id === item.id &&
+        other.datasetId === item.datasetId &&
+        other.firstTime === item.firstTime &&
+        other.lastTime === item.lastTime &&
+        other.pointSize === item.pointSize
+      );
+    })
+  );
+}
+
+function checkTradeInstrument(
+  session: TradingSession,
+  trade: ClosedTrade,
+): void {
+  check(
+    session.instruments?.some((item) => item.id === trade.instrumentId) ??
+      session.instrumentId === trade.instrumentId,
+    'Сделка не соответствует инструменту сессии.',
+  );
+}
+
 function sessionValue(value: unknown, legacy = false): TradingSession {
   const data = object(value);
   id(data.id);
@@ -144,6 +233,19 @@ function sessionValue(value: unknown, legacy = false): TradingSession {
     data.simulationEndTime === undefined || finite(data.simulationEndTime),
     'Некорректное время симуляции.',
   );
+  if (data.instruments !== undefined) {
+    const settings = object(data.simulationSettings);
+    simulationInstruments(
+      data.instruments,
+      settings,
+      id(data.instrumentId),
+      id(data.datasetId),
+    );
+    check(
+      settings.startTime === data.simulationStartTime,
+      'Начало симуляции не соответствует торговой сессии.',
+    );
+  }
   if (!legacy)
     check(
       data.initialBalance !== undefined &&
@@ -292,9 +394,7 @@ function characteristicValue(value: unknown): TradeCharacteristic {
 function checkpointValue(value: unknown, legacy = false): SavedSimulation {
   const data = object(value);
   id(data.sessionId);
-  const instrument = object(data.instrument);
-  id(instrument.id);
-  id(instrument.datasetId);
+  const instrument = instrumentValue(data.instrument);
   const settings = object(data.settings);
   const replay = object(data.replay);
   const trading = object(data.trading);
@@ -305,23 +405,30 @@ function checkpointValue(value: unknown, legacy = false): SavedSimulation {
       typeof data.tradeVolume === 'string',
     'Некорректное сохранение симуляции.',
   );
-  check(
-    finite(instrument.firstTime) &&
-      finite(instrument.lastTime) &&
-      finite(instrument.pointSize) &&
-      instrument.pointSize > 0,
-    'Некорректный инструмент сохранения.',
-  );
-  try {
-    validateSimulationSettings(
-      settings as unknown as SavedSimulation['settings'],
-      instrument as unknown as SavedSimulation['instrument'],
-    );
-  } catch (cause) {
-    throw new HttpError(
-      400,
-      cause instanceof Error ? cause.message : 'Некорректный период симуляции.',
-    );
+  const instruments =
+    data.instruments === undefined
+      ? [instrument]
+      : simulationInstruments(
+          data.instruments,
+          settings,
+          instrument.id,
+          instrument.datasetId,
+        );
+  const byId = new Map(instruments.map((item) => [item.id, item]));
+  if (data.instruments === undefined) {
+    try {
+      validateSimulationSettings(
+        settings as unknown as SimulationSettings,
+        instrument,
+      );
+    } catch (cause) {
+      throw new HttpError(
+        400,
+        cause instanceof Error
+          ? cause.message
+          : 'Некорректный период симуляции.',
+      );
+    }
   }
   check(
     finite(replay.time) &&
@@ -371,7 +478,7 @@ function checkpointValue(value: unknown, legacy = false): SavedSimulation {
     for (const review of pending) {
       check(
         review.trade.sessionId === data.sessionId &&
-          review.trade.instrumentId === instrument.id &&
+          byId.has(review.trade.instrumentId) &&
           review.trade.closedAt <= (replay.time as number) &&
           review.trade.ticket < (trading.nextTicket as number) &&
           review.balanceEntry.sequence <= (trading.balanceSequence as number) &&
@@ -394,6 +501,33 @@ function checkpointValue(value: unknown, legacy = false): SavedSimulation {
       (finite(snapshot.currentPrice) && snapshot.currentPrice > 0),
     'Некорректная текущая цена.',
   );
+  if (data.instruments !== undefined) {
+    const activeId = id(snapshot.activeInstrumentId);
+    const values = object(trading.pointValues);
+    const prices = object(snapshot.currentPrices ?? {});
+    check(
+      byId.has(activeId) &&
+        Object.keys(values).length === instruments.length &&
+        Object.entries(values).every(
+          ([key, value]) => byId.has(key) && finite(value) && value > 0,
+        ) &&
+        values[activeId] === trading.pointValuePer001,
+      'Некорректные цены пункта инструментов.',
+    );
+    check(
+      Object.entries(prices).every(([key, value]) => {
+        const item = byId.get(key);
+        return (
+          item &&
+          item.firstTime <= (replay.time as number) &&
+          Math.ceil(item.lastTime) >= (replay.time as number) &&
+          finite(value) &&
+          value > 0
+        );
+      }) && prices[activeId] === snapshot.currentPrice,
+      'Некорректные котировки инструментов.',
+    );
+  }
   const orderIds = new Set<string>();
   const tickets = new Set<number>();
   for (const value of snapshot.orders) {
@@ -410,7 +544,7 @@ function checkpointValue(value: unknown, legacy = false): SavedSimulation {
     orderIds.add(orderId);
     tickets.add(order.ticket);
     check(
-      order.instrumentId === instrument.id &&
+      byId.has(id(order.instrumentId)) &&
         typeof order.ticker === 'string' &&
         ['buy', 'sell'].includes(String(order.side)) &&
         ['market', 'limit'].includes(String(order.kind)) &&
@@ -443,7 +577,8 @@ function checkpointValue(value: unknown, legacy = false): SavedSimulation {
     id(marker.id);
     id(marker.orderId);
     check(
-      ['open', 'close'].includes(String(marker.phase)) &&
+      (data.instruments === undefined || byId.has(id(marker.instrumentId))) &&
+        ['open', 'close'].includes(String(marker.phase)) &&
         ['buy', 'sell'].includes(String(marker.side)) &&
         finite(marker.time) &&
         finite(marker.price) &&
@@ -512,6 +647,30 @@ export class PostgresTradingStore {
     if (!rows[0])
       throw new HttpError(404, 'Торговая сессия больше не существует.');
     return rows[0].payload;
+  }
+
+  /** Lock all selected CSV bindings in one query, in a stable order. */
+  private async lockInstruments(
+    tx: SQL,
+    instruments: Instrument[],
+  ): Promise<void> {
+    const rows = await tx<
+      Pick<Instrument, 'id' | 'datasetId' | 'firstTime' | 'lastTime'>[]
+    >`
+      SELECT i.id, i.dataset_id AS "datasetId", d.first_time AS "firstTime", d.last_time AS "lastTime"
+      FROM market_instruments i JOIN market_datasets d ON d.owner_id=i.owner_id AND d.id=i.dataset_id
+      WHERE i.owner_id=${this.ownerId} AND i.id IN ${tx(instruments.map(({ id }) => id))} AND d.status='ready'
+      ORDER BY i.id FOR SHARE OF i`;
+    const byId = new Map(rows.map((item) => [item.id, item]));
+    for (const item of instruments) {
+      const actual = byId.get(item.id);
+      if (
+        actual?.datasetId !== item.datasetId ||
+        actual.firstTime !== item.firstTime ||
+        actual.lastTime !== item.lastTime
+      )
+        throw new HttpError(409, 'Инструмент удалён или его CSV был заменён.');
+    }
   }
 
   async getSession(sessionId: string): Promise<TradingSession | undefined> {
@@ -601,14 +760,22 @@ export class PostgresTradingStore {
         409,
         'Сначала заполните характеристики ожидающих сделок.',
       );
-    const market = new PostgresMarketStore(tx, this.ownerId);
-    let instrument: Awaited<ReturnType<PostgresMarketStore['getInstrument']>>;
-    try {
-      instrument = await market.getInstrument(session.instrumentId, true);
-    } catch (cause) {
-      if (cause instanceof HttpError && cause.status === 404)
-        throw new HttpError(409, 'Инструмент удалён или его CSV был заменён.');
-      throw cause;
+    let instrument: Instrument;
+    if (session.instruments) {
+      await this.lockInstruments(tx, session.instruments);
+      instrument = session.instruments[0];
+    } else {
+      const market = new PostgresMarketStore(tx, this.ownerId);
+      try {
+        instrument = await market.getInstrument(session.instrumentId, true);
+      } catch (cause) {
+        if (cause instanceof HttpError && cause.status === 404)
+          throw new HttpError(
+            409,
+            'Инструмент удалён или его CSV был заменён.',
+          );
+        throw cause;
+      }
     }
     const trades = await tx<
       Row<ClosedTrade>[]
@@ -616,16 +783,21 @@ export class PostgresTradingStore {
     const balances = await tx<
       Row<BalanceHistoryEntry>[]
     >`SELECT payload FROM terminal_balances WHERE owner_id=${this.ownerId} AND session_id=${sessionId} ORDER BY sequence,id`;
-    const preferences = await tx<
-      { value: string | null }[]
-    >`SELECT point_values->>${session.instrumentId} AS value FROM terminal_preferences WHERE owner_id=${this.ownerId}`;
+    const instrumentIds = (session.instruments ?? [instrument]).map(
+      ({ id }) => id,
+    );
+    const preferences = await tx<{ key: string; value: string }[]>`
+      SELECT key, value FROM terminal_preferences, jsonb_each_text(point_values)
+      WHERE owner_id=${this.ownerId} AND key IN ${tx(instrumentIds)}`;
     try {
       const saved = buildRecoveredSimulation({
         session,
         instrument,
         trades: trades.map(({ payload }) => payload),
         balanceHistory: balances.map(({ payload }) => payload),
-        pointValuePer001: Number(preferences[0]?.value),
+        pointValues: Object.fromEntries(
+          preferences.map(({ key, value }) => [key, Number(value)]),
+        ),
         savedAt: Date.now(),
       });
       if (
@@ -709,7 +881,17 @@ export class PostgresTradingStore {
       case 'checkpoints':
         rows = await this.sql<
           Row<unknown>[]
-        >`SELECT jsonb_build_object('sessionId',session_id,'instrument',jsonb_build_object('id',payload->'instrument'->'id','ticker',payload->'instrument'->'ticker','datasetId',payload->'instrument'->'datasetId'),'replay',jsonb_build_object('time',payload->'replay'->'time'),'savedAt',saved_at) AS payload FROM terminal_checkpoints WHERE owner_id = ${this.ownerId} ORDER BY saved_at DESC, session_id LIMIT ${limit + 1} OFFSET ${offset}`;
+        >`SELECT jsonb_strip_nulls(jsonb_build_object(
+             'sessionId', session_id,
+             'instrument', jsonb_build_object('id', payload->'instrument'->'id', 'ticker', payload->'instrument'->'ticker', 'datasetId', payload->'instrument'->'datasetId'),
+             'instruments', (
+               SELECT jsonb_agg(jsonb_build_object('id', item->'id', 'ticker', item->'ticker', 'datasetId', item->'datasetId') ORDER BY position)
+               FROM jsonb_array_elements(payload->'instruments') WITH ORDINALITY AS items(item, position)
+             ),
+             'replay', jsonb_build_object('time', payload->'replay'->'time'),
+             'savedAt', saved_at
+           )) AS payload FROM terminal_checkpoints
+           WHERE owner_id = ${this.ownerId} ORDER BY saved_at DESC, session_id LIMIT ${limit + 1} OFFSET ${offset}`;
         break;
       case 'trades':
         rows = await this.sql<
@@ -744,6 +926,8 @@ export class PostgresTradingStore {
     const session = sessionValue(value);
     session.balance = session.initialBalance;
     await this.sql.begin(async (tx) => {
+      if (session.instruments)
+        await this.lockInstruments(tx, session.instruments);
       const inserted = await tx<
         { id: string }[]
       >`INSERT INTO terminal_sessions (owner_id, id, started_at, payload) VALUES (${this.ownerId}, ${session.id}, ${session.startedAt}, ${session}::jsonb) ON CONFLICT (owner_id, id) DO NOTHING RETURNING id`;
@@ -811,10 +995,7 @@ export class PostgresTradingStore {
     const review = reviewValue(value);
     await this.sql.begin(async (tx) => {
       const session = await this.lockedSession(tx, review.trade.sessionId);
-      check(
-        session.instrumentId === review.trade.instrumentId,
-        'Сделка не соответствует инструменту сессии.',
-      );
+      checkTradeInstrument(session, review.trade);
       const exists = await tx<
         { id: string }[]
       >`SELECT id FROM terminal_trades WHERE owner_id=${this.ownerId} AND id=${review.trade.id} UNION ALL SELECT id FROM terminal_reviews WHERE owner_id=${this.ownerId} AND id=${review.trade.id}`;
@@ -1062,8 +1243,7 @@ export class PostgresTradingStore {
           'Завершённую сессию нельзя сохранить для продолжения.',
         );
       check(
-        session.instrumentId === saved.instrument.id &&
-          session.datasetId === saved.instrument.datasetId,
+        matchesSession(session, saved),
         'Сохранение не соответствует торговой сессии.',
       );
       const reviews = await tx<
@@ -1475,11 +1655,7 @@ export class PostgresTradingStore {
             id: row.sessionId,
             reason: 'Торговая сессия уже завершена в облаке.',
           });
-        if (
-          session &&
-          (session.instrumentId !== row.instrument.id ||
-            session.datasetId !== row.instrument.datasetId)
-        )
+        if (session && !matchesSession(session, row))
           conflicts.push({
             table: batch.table,
             id: row.sessionId,
@@ -1544,7 +1720,13 @@ export class PostgresTradingStore {
         }
         case 'trades': {
           const values = batch.records;
-          await ownedSessions(values.map((row) => row.sessionId));
+          const sessions = await ownedSessions(
+            values.map((row) => row.sessionId),
+          );
+          for (const trade of values) {
+            const session = sessions.get(trade.sessionId);
+            if (session) checkTradeInstrument(session, trade);
+          }
           const rows = values.map((row) => ({
             owner_id: this.ownerId,
             id: row.id,
@@ -1597,7 +1779,13 @@ export class PostgresTradingStore {
         }
         case 'pendingTradeReviews': {
           const values = batch.records;
-          await ownedSessions(values.map((row) => row.trade.sessionId));
+          const sessions = await ownedSessions(
+            values.map((row) => row.trade.sessionId),
+          );
+          for (const { trade } of values) {
+            const session = sessions.get(trade.sessionId);
+            if (session) checkTradeInstrument(session, trade);
+          }
           const rows = values.map((row) => ({
             owner_id: this.ownerId,
             id: row.trade.id,
@@ -1650,8 +1838,7 @@ export class PostgresTradingStore {
           const rows = values.map((row) => {
             const session = sessions.get(row.sessionId);
             check(
-              session?.instrumentId === row.instrument.id &&
-                session?.datasetId === row.instrument.datasetId,
+              session && matchesSession(session, row),
               'Сохранение не соответствует сессии.',
             );
             const expectedBalance =

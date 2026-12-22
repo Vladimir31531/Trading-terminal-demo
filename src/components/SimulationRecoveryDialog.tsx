@@ -61,8 +61,12 @@ export function SimulationRecoveryDialog({
         </DialogHeader>
         {recovery && (
           <dl className="grid grid-cols-2 gap-x-4 gap-y-2 rounded-md border bg-muted/30 p-3 text-sm">
-            <dt>Инструмент</dt>
-            <dd>{recovery.saved.instrument.ticker}</dd>
+            <dt>{recovery.saved.instruments ? 'Инструменты' : 'Инструмент'}</dt>
+            <dd>
+              {recovery.saved.instruments
+                ?.map((item) => item.ticker)
+                .join(', ') ?? recovery.saved.instrument.ticker}
+            </dd>
             <dt>Продолжить с (UTC)</dt>
             <dd>{dateFormat.format(recovery.saved.replay.time * 1000)}</dd>
             <dt>Записано сделок</dt>
@@ -74,8 +78,9 @@ export function SimulationRecoveryDialog({
           </dl>
         )}
         <p className="text-xs text-muted-foreground">
-          Воспроизведение откроется на паузе, со скоростью 1× и периодом до
-          конца доступных данных.
+          {recovery?.saved.instruments
+            ? `Воспроизведение откроется на паузе. Конец симуляции — ${dateFormat.format(recovery.saved.settings.endTime * 1000)} UTC, скорость — ${recovery.saved.replay.speed}×.`
+            : 'Воспроизведение откроется на паузе, со скоростью 1× и периодом до конца доступных данных.'}
         </p>
         {error && (
           <p className="form-error" role="alert">

@@ -6,6 +6,7 @@ import type { TradingCheckpoint } from './trading';
 export interface SavedSimulationSummary {
   sessionId: string;
   instrument: Pick<Instrument, 'id' | 'ticker' | 'datasetId'>;
+  instruments?: Pick<Instrument, 'id' | 'ticker' | 'datasetId'>[];
   replay: Pick<SimulationCheckpoint, 'time'>;
   savedAt: number;
 }
@@ -14,6 +15,8 @@ export interface SavedSimulationSummary {
 export interface SavedSimulation {
   sessionId: string;
   instrument: Instrument;
+  /** Shared-clock sessions keep the original instrument first, regardless of the visible chart. */
+  instruments?: Instrument[];
   settings: SimulationSettings;
   replay: SimulationCheckpoint;
   trading: TradingCheckpoint;

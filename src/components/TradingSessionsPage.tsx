@@ -33,6 +33,12 @@ const moneyFormat = new Intl.NumberFormat('ru-RU', {
   maximumFractionDigits: 2,
 });
 
+function sessionInstruments(session: TradingSessionSummary): string {
+  return (
+    session.instruments?.map((item) => item.ticker).join(', ') ?? session.ticker
+  );
+}
+
 interface Props {
   onBack: () => void;
   onBeforeDelete: (sessionId: string) => Promise<void>;
@@ -237,7 +243,9 @@ export function TradingSessionsPage({
           <span className="eyebrow">ЖУРНАЛ ТОРГОВЛИ</span>
           <h2>
             {selectedId
-              ? (selected?.ticker ?? 'Торговая сессия')
+              ? selected
+                ? sessionInstruments(selected)
+                : 'Торговая сессия'
               : 'Торговые сессии'}
           </h2>
           <p>
@@ -392,7 +400,7 @@ export function TradingSessionsPage({
                               className="session-open"
                               onClick={() => openSession(session.id)}
                             >
-                              {session.ticker}
+                              {sessionInstruments(session)}
                             </button>
                           </td>
                           <td>{dateFormat.format(session.startedAt)}</td>
@@ -429,7 +437,7 @@ export function TradingSessionsPage({
                               type="button"
                               size="icon-xs"
                               variant="ghost"
-                              aria-label={`Удалить сессию ${session.ticker} от ${dateFormat.format(session.startedAt)}`}
+                              aria-label={`Удалить сессию ${sessionInstruments(session)} от ${dateFormat.format(session.startedAt)}`}
                               title="Удалить сессию"
                               disabled={busy || Boolean(resumingId)}
                               onClick={() => {
@@ -514,7 +522,7 @@ export function SessionResumeButton({
       size="sm"
       variant="outline"
       disabled={busy || resuming}
-      aria-label={`Продолжить сессию ${session.ticker} от ${dateFormat.format(session.startedAt)}`}
+      aria-label={`Продолжить сессию ${sessionInstruments(session)} от ${dateFormat.format(session.startedAt)}`}
       onClick={() => void onResume(session.id)}
     >
       {resuming ? (

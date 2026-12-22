@@ -1,9 +1,11 @@
 import { LoaderCircle, Play } from 'lucide-react';
 import { type FormEvent, useEffect, useState } from 'react';
+import type { MarketRepository } from '../application/market-repository';
+import { checkSimulationAvailability } from '../application/simulation-availability';
 import type { Instrument } from '../domain/market';
 import {
   type SimulationSettings,
-  validateSimulationSettings,
+  validateSimulationInstruments,
 } from '../domain/simulation';
 import { validateInitialBalance } from '../domain/trading';
 import {
@@ -11,6 +13,7 @@ import {
   dateTimeTimestamp,
   dateTimeValue,
 } from './DateTimePicker';
+import { MultiValueFilter } from './MultiValueFilter';
 import { Button } from './ui/button';
 import { Checkbox } from './ui/checkbox';
 import {
@@ -27,16 +30,21 @@ import { Label } from './ui/label';
 interface Props {
   open: boolean;
   instrument: Instrument;
+  instruments: Instrument[];
+  repository: Pick<MarketRepository, 'loadSeconds'>;
   onOpenChange: (open: boolean) => void;
   onStart: (
     settings: SimulationSettings,
     initialBalance: number,
+    selected: Instrument[],
   ) => void | Promise<void>;
 }
 
 export function SimulationDialog({
   open,
   instrument,
+  instruments,
+  repository,
   onOpenChange,
   onStart,
 }: Props) {
@@ -47,31 +55,96 @@ export function SimulationDialog({
   const [balance, setBalance] = useState('1000');
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<readonly string[]>([
+    instrument.id,
+  ]);
+  const startTime = dateTimeTimestamp(start);
+  const selected = instruments.filter((item) => selectedIds.includes(item.id));
+  const endTime = toEnd
+    ? Math.ceil(
+        selected.length
+          ? Math.max(...selected.map((item) => item.lastTime))
+          : instrument.lastTime,
+      )
+    : dateTimeTimestamp(end);
+  const minTime = Math.min(...instruments.map((item) => item.firstTime));
+  const maxTime = Math.max(...instruments.map((item) => item.lastTime));
+  const [availability, setAvailability] =
+    useState<Awaited<ReturnType<typeof checkSimulationAvailability>>>();
+  const validPeriod =
+    Number.isFinite(startTime) &&
+    Number.isFinite(endTime) &&
+    startTime < endTime;
+  const checking =
+    validPeriod &&
+    (availability?.startTime !== startTime || availability.endTime !== endTime);
+  const disabledIds = availability?.unavailable ?? [];
+
+  useEffect(() => {
+    if (!open || !validPeriod) {
+      setAvailability(undefined);
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timer = setTimeout(() => {
+      void checkSimulationAvailability(
+        instruments,
+        { startTime, endTime },
+        repository,
+        signal,
+      )
+        .then((result) => {
+          if (!signal.aborted) setAvailability(result);
+        })
+        .catch((cause: unknown) => {
+          if (!signal.aborted)
+            setError(
+              cause instanceof Error
+                ? cause.message
+                : 'Не удалось проверить период симуляции.',
+            );
+        });
+    }, 200);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [instruments, repository, open, startTime, endTime, validPeriod]);
 
   useEffect(() => {
     if (!open) return;
     setStart(dateTimeValue(instrument.firstTime));
+    setSelectedIds([instrument.id]);
     setEnd(dateTimeValue(instrument.lastTime));
     setToEnd(true);
     setSpeed('1');
     setBalance('1000');
     setError(undefined);
-  }, [open, instrument.firstTime, instrument.lastTime]);
+  }, [open, instrument.id, instrument.firstTime, instrument.lastTime]);
 
   async function startSimulation(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError(undefined);
     const settings: SimulationSettings = {
-      startTime: dateTimeTimestamp(start),
-      endTime: toEnd ? instrument.lastTime : dateTimeTimestamp(end),
+      startTime,
+      endTime,
       speed: Number(speed),
     };
     try {
-      validateSimulationSettings(settings, instrument);
+      if (checking) return;
+      const participants = selected.filter(
+        (item) => !disabledIds.includes(item.id),
+      );
+      participants.sort(
+        (a, b) =>
+          Number(b.id === instrument.id) - Number(a.id === instrument.id),
+      );
+      validateSimulationInstruments(settings, participants);
       const initialBalance = Number(balance);
       validateInitialBalance(initialBalance);
       setBusy(true);
-      await onStart(settings, initialBalance);
+      await onStart(settings, initialBalance, participants);
       onOpenChange(false);
     } catch (cause) {
       setError(
@@ -94,8 +167,8 @@ export function SimulationDialog({
           </div>
           <DialogTitle>Начать симуляцию</DialogTitle>
           <DialogDescription>
-            {instrument.ticker} · выберите период и скорость воспроизведения.
-            Дата и время указаны по UTC.
+            Выберите инструменты, период и скорость воспроизведения. Дата и
+            время указаны по UTC.
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={startSimulation} className="simulation-form grid gap-5">
@@ -104,24 +177,27 @@ export function SimulationDialog({
             label="Начало симуляции"
             value={start}
             onChange={setStart}
-            minTime={instrument.firstTime}
-            maxTime={instrument.lastTime}
+            minTime={minTime}
+            maxTime={maxTime}
           />
           <div className="simulation-period grid gap-3">
             <DateTimePicker
               id="simulation-end"
               label="Конец симуляции"
-              value={end}
+              value={toEnd ? dateTimeValue(endTime) : end}
               onChange={setEnd}
-              minTime={instrument.firstTime}
-              maxTime={instrument.lastTime}
+              minTime={minTime}
+              maxTime={maxTime}
               disabled={toEnd}
             />
             <div className="simulation-checkbox-row flex items-center gap-2">
               <Checkbox
                 id="simulation-to-end"
                 checked={toEnd}
-                onCheckedChange={(checked) => setToEnd(checked === true)}
+                onCheckedChange={(checked) => {
+                  if (!checked) setEnd(dateTimeValue(endTime));
+                  setToEnd(checked === true);
+                }}
               />
               <Label
                 htmlFor="simulation-to-end"
@@ -130,6 +206,38 @@ export function SimulationDialog({
                 до конца доступного графика
               </Label>
             </div>
+          </div>
+          <div className="form-field min-w-0">
+            <Label htmlFor="simulation-instruments">
+              Инструменты
+              {checking && (
+                <LoaderCircle
+                  className="size-3 animate-spin"
+                  aria-label="Проверяем доступность котировок"
+                />
+              )}
+            </Label>
+            <MultiValueFilter
+              id="simulation-instruments"
+              name="Инструменты"
+              options={instruments.map((item) => item.id)}
+              optionLabel={(id) =>
+                instruments.find((item) => item.id === id)?.ticker ?? id
+              }
+              value={selectedIds}
+              onChange={setSelectedIds}
+              disabledOptions={disabledIds}
+              disabled={busy || checking || !validPeriod}
+              showSelected
+            />
+            {validPeriod &&
+              !checking &&
+              Boolean(availability?.failed.length) && (
+                <p className="form-error" role="alert">
+                  Не удалось проверить котировки для{' '}
+                  {availability?.failed.join(', ')}.
+                </p>
+              )}
           </div>
           <div className="form-field">
             <Label htmlFor="simulation-start-speed">Скорость времени</Label>
@@ -183,7 +291,7 @@ export function SimulationDialog({
             >
               Отмена
             </Button>
-            <Button type="submit" disabled={busy}>
+            <Button type="submit" disabled={busy || checking}>
               {busy ? (
                 <LoaderCircle size={15} className="animate-spin" />
               ) : (

@@ -4,6 +4,7 @@ import type { TradeCharacteristic } from '../domain/trade-characteristics';
 import {
   filterTrades,
   type TradeHistoryFilters,
+  tradedInstruments,
 } from '../domain/trade-filters';
 import type {
   BalanceHistoryEntry,
@@ -83,12 +84,14 @@ function SessionHistory({
     characteristics: characteristicFilters,
   });
   const hasFilters = Boolean(
-    filters.openedAt ||
+    filters.instrumentId ||
+      filters.openedAt ||
       filters.closedAt ||
       filters.type ||
       filters.closeReason ||
       Object.values(characteristicFilters).some((value) => value !== undefined),
   );
+  const instruments = tradedInstruments(trades);
   const types = [
     ...new Set(trades.map((trade) => `${trade.side} ${trade.kind}`)),
   ].sort();
@@ -168,6 +171,30 @@ function SessionHistory({
           <table className="sessions-table trade-history-table">
             <thead>
               <tr>
+                <th>
+                  <div className="grid justify-items-start gap-2">
+                    <span>Инструмент</span>
+                    <NativeSelect
+                      size="sm"
+                      className="bg-white text-xs font-normal"
+                      aria-label="Фильтр: Инструмент"
+                      value={filters.instrumentId ?? ''}
+                      onChange={(event) => {
+                        const instrumentId = event.target.value || undefined;
+                        setFilters((current) => ({ ...current, instrumentId }));
+                      }}
+                    >
+                      <NativeSelectOption value="">
+                        Все инструменты
+                      </NativeSelectOption>
+                      {Array.from(instruments, ([id, ticker]) => (
+                        <NativeSelectOption key={id} value={id}>
+                          {ticker}
+                        </NativeSelectOption>
+                      ))}
+                    </NativeSelect>
+                  </div>
+                </th>
                 <th>
                   <div className="grid justify-items-start gap-2">
                     <span>Время открытия UTC</span>
@@ -292,6 +319,7 @@ function SessionHistory({
             <tbody>
               {filteredTrades.map((trade) => (
                 <tr key={trade.id}>
+                  <td>{trade.ticker}</td>
                   <td>{dateFormat.format(trade.openedAt * 1000)}</td>
                   <td>{dateFormat.format(trade.closedAt * 1000)}</td>
                   <td>
@@ -376,7 +404,7 @@ function SessionHistory({
                 <tr>
                   <td
                     colSpan={
-                      11 +
+                      12 +
                       characteristics.length +
                       (onEditTrade ? 1 : 0) +
                       (onDeleteTrade ? 1 : 0)

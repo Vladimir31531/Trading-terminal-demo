@@ -1,12 +1,14 @@
-import type { Candle } from '../domain/market';
+import type { Candle, Instrument } from '../domain/market';
 import {
   type SimulationCheckpoint,
   type SimulationSettings,
   type SimulationSnapshot,
+  validateSimulationInstruments,
   validateSimulationSettings,
   validateSimulationSpeed,
 } from '../domain/simulation';
 import type { MarketRepository } from './market-repository';
+import { loadSharedPage, type ReplaySecond } from './replay-page';
 
 const DEFAULT_PAGE_SIZE = 800;
 const MAX_FRAME_CANDLES = 800;
@@ -25,17 +27,28 @@ const browserScheduler: SimulationScheduler = {
   cancel: (id) => cancelAnimationFrame(id),
 };
 
-/** Replays available source seconds; a market closure never produces empty ticks. */
+type SecondListener = (
+  time: number,
+  quotes: ReadonlyMap<string, Candle>,
+) => void;
+
+/** A single feed retains its source cadence. Shared sessions use one UTC clock. */
 export class SimulationEngine {
   readonly id = crypto.randomUUID();
+  readonly datasetId: string;
+  readonly instruments?: readonly Instrument[];
   readonly settings: Readonly<SimulationSettings>;
   private snapshot: SimulationSnapshot;
   private readonly listeners = new Set<() => void>();
   private readonly tickListeners = new Set<(candle: Candle) => void>();
-  private readonly candleListeners = new Set<(candles: Candle[]) => void>();
+  private readonly secondListeners = new Set<SecondListener>();
+  private readonly candleListeners = new Map<
+    (candles: Candle[]) => void,
+    string
+  >();
   private readonly controller = new AbortController();
-  private page: Candle[] = [];
-  private nextPage: Candle[] | undefined;
+  private page: ReplaySecond[] = [];
+  private nextPage: ReplaySecond[] | undefined;
   private index = 0;
   private after: number | undefined;
   private hasMore = true;
@@ -55,16 +68,19 @@ export class SimulationEngine {
   private readonly prefetchRemaining: number;
 
   constructor(
-    readonly datasetId: string,
+    feed: string | readonly Instrument[],
     settings: SimulationSettings,
     private readonly source: ReplaySource,
     private readonly scheduler: SimulationScheduler = browserScheduler,
   ) {
-    // Instrument bounds are checked by the session form; keep engine invariants too.
-    validateSimulationSettings(settings, {
-      firstTime: settings.startTime,
-      lastTime: settings.endTime,
-    });
+    if (typeof feed === 'string') {
+      validateSimulationSettings(settings);
+      this.datasetId = feed;
+    } else {
+      validateSimulationInstruments(settings, feed);
+      this.instruments = [...feed];
+      this.datasetId = feed[0].datasetId;
+    }
     this.settings = Object.freeze({ ...settings });
     this.pageSize = source.replayPageSize ?? DEFAULT_PAGE_SIZE;
     if (
@@ -87,7 +103,7 @@ export class SimulationEngine {
   }
 
   static restore(
-    datasetId: string,
+    feed: string | readonly Instrument[],
     settings: SimulationSettings,
     source: ReplaySource,
     checkpoint: SimulationCheckpoint,
@@ -104,12 +120,7 @@ export class SimulationEngine {
       checkpoint.budget < 0
     )
       throw new Error('Некорректное сохранённое состояние симуляции.');
-    const simulation = new SimulationEngine(
-      datasetId,
-      settings,
-      source,
-      scheduler,
-    );
+    const simulation = new SimulationEngine(feed, settings, source, scheduler);
     simulation.wantsPlay = false;
     simulation.delivered = checkpoint.delivered;
     simulation.budget = checkpoint.budget;
@@ -142,9 +153,17 @@ export class SimulationEngine {
     return () => this.listeners.delete(listener);
   };
 
-  onCandles(listener: (candles: Candle[]) => void): () => void {
-    this.candleListeners.add(listener);
+  onCandles(
+    listener: (candles: Candle[]) => void,
+    datasetId = this.datasetId,
+  ): () => void {
+    this.candleListeners.set(listener, datasetId);
     return () => this.candleListeners.delete(listener);
+  }
+
+  onSecond(listener: SecondListener): () => void {
+    this.secondListeners.add(listener);
+    return () => this.secondListeners.delete(listener);
   }
 
   /** Observe execution one source second at a time, before chart batch delivery. */
@@ -206,6 +225,7 @@ export class SimulationEngine {
       document.removeEventListener('visibilitychange', this.visibilityChanged);
     this.listeners.clear();
     this.tickListeners.clear();
+    this.secondListeners.clear();
     this.candleListeners.clear();
     this.page = [];
     this.nextPage = undefined;
@@ -291,18 +311,18 @@ export class SimulationEngine {
     this.lastFrame = timestamp;
     const count = Math.min(Math.floor(this.budget), MAX_FRAME_CANDLES);
     if (!count) return;
-    const candles: Candle[] = [];
+    const seconds: ReplaySecond[] = [];
     this.settling = true;
     try {
-      while (candles.length < count && this.remaining()) {
-        const candle = this.page[this.index++];
-        candles.push(candle);
+      while (seconds.length < count && this.remaining()) {
+        const second = this.page[this.index++];
+        seconds.push(second);
         if (!this.remaining() && this.nextPage) this.promotePage();
-        this.deliverTick(candle);
+        this.deliverTick(second);
         if (!this.wantsPlay || this.holds || this.hidden || this.ended()) break;
       }
-      this.budget -= candles.length;
-      this.deliver(candles);
+      this.budget -= seconds.length;
+      this.deliver(seconds);
       // An execution pause must not leave a backlog that jumps prices on Play.
       if (!this.wantsPlay || this.holds || this.hidden) this.budget %= 1;
     } finally {
@@ -319,19 +339,24 @@ export class SimulationEngine {
     }
   }
 
-  private deliverTick(candle: Candle): void {
-    if (!this.tickListeners.size || this.disposed) return;
-    this.snapshot = { ...this.snapshot, time: candle.time };
-    for (const listener of this.tickListeners) listener(candle);
+  private deliverTick({ time, quotes }: ReplaySecond): void {
+    if (this.disposed) return;
+    this.snapshot = { ...this.snapshot, time };
+    for (const listener of this.secondListeners) listener(time, quotes);
+    const candle = quotes.get(this.datasetId);
+    if (candle) for (const listener of this.tickListeners) listener(candle);
   }
 
-  private deliver(candles: Candle[]): void {
-    if (!candles.length || this.disposed) return;
-    this.snapshot = {
-      ...this.snapshot,
-      time: candles[candles.length - 1].time,
-    };
-    for (const listener of this.candleListeners) listener(candles);
+  private deliver(seconds: ReplaySecond[]): void {
+    if (!seconds.length || this.disposed) return;
+    for (const [listener, datasetId] of this.candleListeners) {
+      const candles: Candle[] = [];
+      for (const { quotes } of seconds) {
+        const candle = quotes.get(datasetId);
+        if (candle) candles.push(candle);
+      }
+      listener(candles);
+    }
     for (const listener of this.listeners) listener();
   }
 
@@ -352,11 +377,11 @@ export class SimulationEngine {
       this.remaining()
     ) {
       this.delivered = true;
-      const candle = this.page[this.index++];
+      const second = this.page[this.index++];
       this.settling = true;
       try {
-        this.deliverTick(candle);
-        this.deliver([candle]);
+        this.deliverTick(second);
+        this.deliver([second]);
       } finally {
         this.settling = false;
       }
@@ -393,21 +418,39 @@ export class SimulationEngine {
     if (this.ended() || this.fetching || !this.hasMore)
       return Promise.resolve();
     this.fetching = true;
-    return this.source
-      .loadSeconds(
-        this.datasetId,
-        this.settings.startTime,
-        this.settings.endTime,
-        this.after,
-        this.pageSize,
-        this.controller.signal,
-      )
+    const request = this.instruments
+      ? loadSharedPage(
+          this.source,
+          this.instruments,
+          this.settings.startTime,
+          this.settings.endTime,
+          this.after,
+          this.pageSize,
+          this.controller.signal,
+        )
+      : this.source
+          .loadSeconds(
+            this.datasetId,
+            this.settings.startTime,
+            this.settings.endTime,
+            this.after,
+            this.pageSize,
+            this.controller.signal,
+          )
+          .then(({ candles, hasMore }) => ({
+            seconds: candles.map((candle) => ({
+              time: candle.time,
+              quotes: new Map([[this.datasetId, candle]]),
+            })),
+            hasMore,
+          }));
+    return request
       .then((page) => {
         if (this.disposed) return;
         this.fetching = false;
-        this.hasMore = page.hasMore && page.candles.length > 0;
-        this.after = page.candles.at(-1)?.time ?? this.after;
-        this.nextPage = page.candles;
+        this.hasMore = page.hasMore && page.seconds.length > 0;
+        this.after = page.seconds.at(-1)?.time ?? this.after;
+        this.nextPage = page.seconds;
         if (!this.remaining()) this.promotePage();
         this.resume();
       })

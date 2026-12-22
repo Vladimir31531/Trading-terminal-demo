@@ -7,7 +7,6 @@ import {
   type PendingTradeReview,
   type ProtectionLevels,
   type TradeCloseReason,
-  type TradeMarker,
   type TradeOrder,
   type TradeProtection,
   type TradeReviewDetails,
@@ -35,14 +34,18 @@ interface TradingHistoryWriter {
   finishSession(sessionId: string, endedAt: number): Promise<void>;
 }
 
+interface TradingInstrument extends Instrument {
+  pointValuePer001: number;
+}
+
 export class TradingEngine {
   private snapshot: TradingSnapshot;
-  private pointValuePer001 = 1;
+  private readonly instruments = new Map<string, TradingInstrument>();
   private ticket = 1;
   private balanceSequence = 0;
   private readonly listeners = new Set<() => void>();
   private unsubscribeCandles?: () => void;
-  private unsubscribeCandle?: () => void;
+  private unsubscribeSecond?: () => void;
   private unsubscribeSimulation?: () => void;
   private simulation?: SimulationEngine;
   private releaseReviewHold?: () => void;
@@ -54,18 +57,32 @@ export class TradingEngine {
 
   constructor(
     private readonly session: TradingSession,
-    private readonly instrument: Instrument,
+    instrument: Instrument,
     private readonly history: TradingHistoryWriter,
   ) {
-    if (!Number.isFinite(instrument.pointSize) || instrument.pointSize <= 0)
-      throw new Error(
-        `Не удалось загрузить сохранённый размер пункта для ${instrument.ticker}. Перезапустите локальный сервис и сохраните настройку инструмента ещё раз.`,
-      );
+    const selection = session.instruments ?? [instrument];
+    for (const item of selection) {
+      if (!Number.isFinite(item.pointSize) || item.pointSize <= 0)
+        throw new Error(
+          `Не удалось загрузить сохранённый размер пункта для ${item.ticker}. Перезапустите локальный сервис и сохраните настройку инструмента ещё раз.`,
+        );
+      this.instruments.set(item.id, { ...item, pointValuePer001: 1 });
+    }
+    if (
+      this.instruments.size !== selection.length ||
+      this.instruments.get(session.instrumentId)?.datasetId !==
+        session.datasetId
+    )
+      throw new Error('Некорректный набор инструментов торговой сессии.');
     const initialBalance = session.initialBalance ?? Number.NaN;
     validateInitialBalance(initialBalance);
     this.snapshot = {
       sessionId: session.id,
       currentTime: session.simulationStartTime ?? session.startedAt / 1000,
+      ...(session.instruments && {
+        activeInstrumentId: session.instrumentId,
+        currentPrices: {},
+      }),
       balance: initialBalance,
       orders: [],
       markers: [],
@@ -100,7 +117,15 @@ export class TradingEngine {
       throw new Error('Некорректное сохранённое состояние торговой сессии.');
     const trading = new TradingEngine(session, instrument, history);
     trading.snapshot = structuredClone(snapshot);
-    trading.pointValuePer001 = pointValuePer001;
+    trading.instrument.pointValuePer001 = pointValuePer001;
+    for (const [id, value] of Object.entries(checkpoint.pointValues ?? {})) {
+      validatePrice(value, 'Цена пункта');
+      trading.requireInstrument(id).pointValuePer001 = value;
+    }
+    for (const order of snapshot.orders)
+      trading.requireInstrument(order.instrumentId);
+    if (session.instruments)
+      trading.snapshot.currentPrice = trading.quote(trading.instrument.id);
     trading.ticket = nextTicket;
     trading.balanceSequence = balanceSequence;
     return trading;
@@ -113,17 +138,25 @@ export class TradingEngine {
     this.assertActive();
     return {
       snapshot: structuredClone(this.snapshot),
-      pointValuePer001: this.pointValuePer001,
+      pointValuePer001: this.instrument.pointValuePer001,
+      ...(this.session.instruments && {
+        pointValues: Object.fromEntries(
+          Array.from(this.instruments, ([id, item]) => [
+            id,
+            item.pointValuePer001,
+          ]),
+        ),
+      }),
       nextTicket: this.ticket,
       balanceSequence: this.balanceSequence,
     };
   }
 
   detach(): void {
-    this.unsubscribeCandle?.();
+    this.unsubscribeSecond?.();
     this.unsubscribeCandles?.();
     this.unsubscribeSimulation?.();
-    this.unsubscribeCandle = undefined;
+    this.unsubscribeSecond = undefined;
     this.unsubscribeCandles = undefined;
     this.unsubscribeSimulation = undefined;
     this.releaseReviewHold?.();
@@ -141,7 +174,7 @@ export class TradingEngine {
   connect(simulation: SimulationEngine): void {
     this.detach();
     this.simulation = simulation;
-    this.unsubscribeCandle = simulation.onCandle(this.processCandle);
+    this.unsubscribeSecond = simulation.onSecond(this.processSecond);
     this.unsubscribeCandles = simulation.onCandles(() => this.publish());
     this.unsubscribeSimulation = simulation.subscribe(() => {
       const status = simulation.getSnapshot().status;
@@ -151,11 +184,26 @@ export class TradingEngine {
     if (this.snapshot.pendingTradeReviews?.length) this.pauseForReview();
   }
 
-  setPointValuePer001(value: number): void {
+  selectInstrument(instrumentId: string): void {
+    if (instrumentId === this.instrument.id) return;
+    this.requireInstrument(instrumentId);
+    this.snapshot = {
+      ...this.snapshot,
+      activeInstrumentId: instrumentId,
+      currentPrice: this.quote(instrumentId),
+    };
+    this.publish();
+  }
+
+  setPointValuePer001(value: number, instrumentId = this.instrument.id): void {
     if (!Number.isFinite(value) || value <= 0)
       throw new Error('Цена пункта должна быть числом больше нуля.');
-    this.pointValuePer001 = value;
-    this.recalculateOpenProfit();
+    this.requireInstrument(instrumentId).pointValuePer001 = value;
+    this.snapshot.orders = this.snapshot.orders.map((order) =>
+      order.instrumentId === instrumentId && order.status === 'open'
+        ? { ...order, profit: this.profit(order, order.currentPrice) }
+        : order,
+    );
     this.publish();
   }
 
@@ -190,6 +238,7 @@ export class TradingEngine {
       {
         id: crypto.randomUUID(),
         orderId: id,
+        instrumentId: this.instrument.id,
         phase: 'open',
         time,
         price,
@@ -262,18 +311,15 @@ export class TradingEngine {
             : order.takeProfit + shift,
     };
     validateProtection(order.side, referencePrice, protection);
+    const edited = { ...order, price, volume, ...protection };
+    const quote = this.quote(order.instrumentId);
+    const updated =
+      edited.status === 'pending' && quote !== undefined
+        ? this.fillLimit(edited, quote)
+        : edited;
     this.snapshot.orders = this.snapshot.orders.map((item) =>
-      item.id === id
-        ? {
-            ...item,
-            price,
-            volume,
-            stopLoss: protection.stopLoss,
-            takeProfit: protection.takeProfit,
-          }
-        : item,
+      item.id === id ? updated : item,
     );
-    this.tryFillPending(this.snapshot.currentPrice, this.snapshot.currentTime);
     this.publish();
   }
 
@@ -299,15 +345,15 @@ export class TradingEngine {
       this.publish();
       return;
     }
+    this.requireOrderQuote(order);
     this.simulation?.pause();
-    // Settling the clock may have closed this position through its protection.
+    // Settling the clock may have closed the position or advanced into a gap.
     if (!this.snapshot.orders.some((item) => item.id === id)) return;
-    this.closePosition(
-      order,
-      this.snapshot.currentPrice ?? order.price,
-      this.snapshot.currentTime,
-      'manual',
+    const price = this.requireOrderQuote(order);
+    this.snapshot.orders = this.snapshot.orders.filter(
+      (item) => item.id !== id,
     );
+    this.recordClose(order, price, this.snapshot.currentTime, 'manual');
     this.publish();
   }
 
@@ -375,10 +421,9 @@ export class TradingEngine {
     if (this.closed) return this.flushWrites();
     this.closed = true;
     this.detach();
-    const exitPrice = this.snapshot.currentPrice;
-    for (const order of [...this.snapshot.orders]) {
-      if (order.status === 'open' && exitPrice !== undefined)
-        this.closePosition(order, exitPrice, time, 'simulation-end');
+    for (const order of this.snapshot.orders) {
+      if (order.status === 'open')
+        this.recordClose(order, order.currentPrice, time, 'simulation-end');
     }
     this.snapshot.orders = [];
     this.snapshot.currentTime = time;
@@ -390,78 +435,37 @@ export class TradingEngine {
     await this.writeChain;
   }
 
-  private readonly processCandle = (candle: Candle): void => {
-    this.snapshot.currentTime = candle.time;
-    this.snapshot.currentPrice = candle.close;
-    const filledOrders = this.tryFillPending(
-      candle.close,
-      candle.time,
-      candle.low,
-      candle.high,
-    );
-    this.checkProtection(
-      candle.close,
-      candle.time,
-      candle.low,
-      candle.high,
-      filledOrders,
-    );
-    this.recalculateOpenProfit();
-  };
-
-  private tryFillPending(
-    price = this.snapshot.currentPrice,
-    time = this.snapshot.currentTime,
-    low = price,
-    high = price,
-  ): Set<string> {
-    const filled = new Set<string>();
-    if (price === undefined || low === undefined || high === undefined)
-      return filled;
-    const markers: TradeMarker[] = [];
-    this.snapshot.orders = this.snapshot.orders.map((order) => {
-      const reached =
-        order.status === 'pending' &&
-        (order.side === 'buy' ? low <= order.price : high >= order.price);
-      if (!reached) return order;
-      filled.add(order.id);
-      markers.push({
-        id: crypto.randomUUID(),
-        orderId: order.id,
-        phase: 'open',
-        time,
-        price: order.price,
-        side: order.side,
-      });
-      return {
-        ...order,
-        status: 'open',
-        currentPrice: price,
-        openedAt: time,
-        profit: calculateProfit(
-          order.side,
-          order.price,
-          price,
-          this.instrument.pointSize,
-          this.pointValuePer001,
-          order.volume,
-        ),
-      };
-    });
-    if (markers.length)
-      this.snapshot.markers = [...this.snapshot.markers, ...markers];
-    return filled;
-  }
-
-  private checkProtection(
-    price: number,
+  private readonly processSecond = (
     time: number,
-    low = price,
-    high = price,
-    filledOrders = new Set<string>(),
-  ): void {
-    for (const order of [...this.snapshot.orders]) {
-      if (order.status !== 'open' || filledOrders.has(order.id)) continue;
+    quotes: ReadonlyMap<string, Candle>,
+  ): void => {
+    this.snapshot.currentTime = time;
+    this.snapshot.currentPrice = quotes.get(this.instrument.datasetId)?.close;
+    if (this.session.instruments) {
+      const prices: Record<string, number> = Object.create(null);
+      for (const { id, datasetId } of this.instruments.values()) {
+        const candle = quotes.get(datasetId);
+        if (candle) prices[id] = candle.close;
+      }
+      this.snapshot.currentPrices = prices;
+    }
+    if (!this.snapshot.orders.length) return;
+
+    // Settle the entire second in ticket order, even if the first exit pauses replay.
+    const remaining: TradeOrder[] = [];
+    for (const order of this.snapshot.orders) {
+      const candle = quotes.get(
+        this.requireInstrument(order.instrumentId).datasetId,
+      );
+      if (!candle) {
+        remaining.push(order);
+        continue;
+      }
+      const { low, high, close } = candle;
+      if (order.status === 'pending') {
+        remaining.push(this.fillLimit(order, close, low, high));
+        continue;
+      }
       const stopHit =
         order.stopLoss !== undefined &&
         (order.side === 'buy' ? low <= order.stopLoss : high >= order.stopLoss);
@@ -473,26 +477,57 @@ export class TradingEngine {
       if (stopHit || targetHit) {
         const reason: TradeCloseReason = stopHit ? 'stop-loss' : 'take-profit';
         const exitPrice = stopHit ? order.stopLoss : order.takeProfit;
-        this.closePosition(order, exitPrice ?? price, time, reason);
+        this.recordClose(order, exitPrice ?? close, time, reason);
+      } else {
+        remaining.push({
+          ...order,
+          currentPrice: close,
+          profit: this.profit(order, close),
+        });
       }
     }
+    this.snapshot.orders = remaining;
+  };
+
+  private fillLimit(
+    order: TradeOrder,
+    price: number,
+    low = price,
+    high = price,
+  ): TradeOrder {
+    const reached =
+      order.side === 'buy' ? low <= order.price : high >= order.price;
+    if (!reached) return { ...order, currentPrice: price };
+    const time = this.snapshot.currentTime;
+    this.snapshot.markers = [
+      ...this.snapshot.markers,
+      {
+        id: crypto.randomUUID(),
+        orderId: order.id,
+        instrumentId: order.instrumentId,
+        phase: 'open',
+        time,
+        price: order.price,
+        side: order.side,
+      },
+    ];
+    return {
+      ...order,
+      status: 'open',
+      currentPrice: price,
+      openedAt: time,
+      profit: this.profit(order, price),
+    };
   }
 
-  private closePosition(
+  private recordClose(
     order: TradeOrder,
     exitPrice: number,
     closedAt: number,
     closeReason: TradeCloseReason,
   ): void {
     const openedAt = order.openedAt ?? order.placedAt;
-    const profit = calculateProfit(
-      order.side,
-      order.price,
-      exitPrice,
-      this.instrument.pointSize,
-      this.pointValuePer001,
-      order.volume,
-    );
+    const profit = this.profit(order, exitPrice);
     const closedTrade: ClosedTrade = {
       id: crypto.randomUUID(),
       orderId: order.id,
@@ -510,14 +545,12 @@ export class TradingEngine {
       profit,
       closeReason,
     };
-    this.snapshot.orders = this.snapshot.orders.filter(
-      (item) => item.id !== order.id,
-    );
     this.snapshot.markers = [
       ...this.snapshot.markers,
       {
         id: crypto.randomUUID(),
         orderId: order.id,
+        instrumentId: order.instrumentId,
         phase: 'close',
         time: closedAt,
         price: exitPrice,
@@ -550,24 +583,43 @@ export class TradingEngine {
       this.releaseReviewHold = this.simulation?.hold();
   }
 
-  private recalculateOpenProfit(): void {
-    const currentPrice = this.snapshot.currentPrice;
-    if (currentPrice === undefined) return;
-    this.snapshot.orders = this.snapshot.orders.map((order) => ({
-      ...order,
-      currentPrice,
-      profit:
-        order.status === 'open'
-          ? calculateProfit(
-              order.side,
-              order.price,
-              currentPrice,
-              this.instrument.pointSize,
-              this.pointValuePer001,
-              order.volume,
-            )
-          : 0,
-    }));
+  private get instrument(): TradingInstrument {
+    return this.requireInstrument(
+      this.snapshot.activeInstrumentId ?? this.session.instrumentId,
+    );
+  }
+
+  private requireInstrument(instrumentId: string): TradingInstrument {
+    const instrument = this.instruments.get(instrumentId);
+    if (!instrument) throw new Error('Инструмент не входит в торговую сессию.');
+    return instrument;
+  }
+
+  private quote(instrumentId: string): number | undefined {
+    if (!this.session.instruments) return this.snapshot.currentPrice;
+    const prices = this.snapshot.currentPrices;
+    return prices && Object.hasOwn(prices, instrumentId)
+      ? prices[instrumentId]
+      : undefined;
+  }
+
+  private requireOrderQuote(order: TradeOrder): number {
+    const price = this.quote(order.instrumentId);
+    if (price === undefined)
+      throw new Error(`Нет текущей цены для ${order.ticker}.`);
+    return price;
+  }
+
+  private profit(order: TradeOrder, price: number): number {
+    const instrument = this.requireInstrument(order.instrumentId);
+    return calculateProfit(
+      order.side,
+      order.price,
+      price,
+      instrument.pointSize,
+      instrument.pointValuePer001,
+      order.volume,
+    );
   }
 
   private requireOrder(id: string): TradeOrder {

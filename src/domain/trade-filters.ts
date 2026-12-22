@@ -24,11 +24,19 @@ export type CharacteristicMultiFilters = Readonly<
 >;
 
 export interface TradeHistoryFilters {
+  instrumentId?: string;
   openedAt?: TradeDateRange;
   closedAt?: TradeDateRange;
   type?: string;
   closeReason?: ClosedTrade['closeReason'];
   characteristics?: CharacteristicFilters;
+}
+
+/** Use the ticker recorded in history even if the instrument was later renamed or removed. */
+export function tradedInstruments(
+  trades: readonly ClosedTrade[],
+): ReadonlyMap<string, string> {
+  return new Map(trades.map((trade) => [trade.instrumentId, trade.ticker]));
 }
 
 function withinRange(time: number, range?: TradeDateRange): boolean {
@@ -58,6 +66,8 @@ export function filterTrades(
 ): ClosedTrade[] {
   return trades.filter(
     (trade) =>
+      (filters.instrumentId === undefined ||
+        trade.instrumentId === filters.instrumentId) &&
       withinRange(trade.openedAt, filters.openedAt) &&
       withinRange(trade.closedAt, filters.closedAt) &&
       (filters.type === undefined ||
@@ -74,6 +84,7 @@ export function analyzeCustomTradingSession(
   trades: readonly ClosedTrade[],
   balanceHistory: readonly BalanceHistoryEntry[],
   filters: CharacteristicFilters | CharacteristicMultiFilters,
+  instrumentIds?: readonly string[],
 ): SessionAnalytics {
   const validTrades = trades.filter(
     (trade) =>
@@ -109,7 +120,12 @@ export function analyzeCustomTradingSession(
   };
   return analyzeTradingSession(
     periodSession,
-    validTrades.filter((trade) => matchesCharacteristics(trade, filters)),
+    validTrades.filter(
+      (trade) =>
+        (instrumentIds === undefined ||
+          instrumentIds.includes(trade.instrumentId)) &&
+        matchesCharacteristics(trade, filters),
+    ),
     balanceHistory,
     { balanceSource: 'trades' },
   );

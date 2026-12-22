@@ -1,13 +1,15 @@
 import { describe, expect, test } from 'bun:test';
 import type { MarketRepository } from '../src/application/market-repository';
+import { checkSimulationAvailability } from '../src/application/simulation-availability';
 import {
   SimulationEngine,
   type SimulationScheduler,
 } from '../src/application/simulation-engine';
-import type { Candle, HistoryPage } from '../src/domain/market';
+import type { Candle, HistoryPage, Instrument } from '../src/domain/market';
 import {
   aggregateReplayCandle,
   type SimulationSettings,
+  validateSimulationInstruments,
   validateSimulationSettings,
 } from '../src/domain/simulation';
 
@@ -137,6 +139,173 @@ describe('simulation settings and replay aggregation', () => {
     expect(aggregateReplayCandle(candle(120), candle(180), '1m')).toEqual(
       candle(180),
     );
+  });
+});
+
+describe('shared UTC replay', () => {
+  const period = { startTime: 100, endTime: 106, speed: 1 };
+  function market(id: string, firstTime: number, lastTime: number): Instrument {
+    return {
+      id,
+      datasetId: `${id}-data`,
+      firstTime,
+      lastTime,
+      ticker: id,
+      pointSize: 1,
+      fileName: `${id}.csv`,
+      fileSize: 100,
+      rowCount: 2,
+      createdAt: 1,
+    };
+  }
+  const a = market('a', 99, 102);
+  const b = market('b', 104, 108);
+
+  test('accepts partial coverage and exact endpoints, rejects empty, duplicated or disjoint selections', () => {
+    expect(() =>
+      validateSimulationInstruments(period, [
+        a,
+        b,
+        market('left', 90, 100),
+        market('right', 106, 202),
+      ]),
+    ).not.toThrow();
+    for (const invalid of [
+      [],
+      [a, a],
+      [market('before', 1, 99)],
+      [market('after', 107, 200)],
+    ]) {
+      expect(() => validateSimulationInstruments(period, invalid)).toThrow();
+    }
+  });
+
+  test('checks interior gaps with a single record and keeps other markets available when a file is missing', async () => {
+    const checked: string[] = [];
+    const result = await checkSimulationAvailability(
+      [
+        a,
+        b,
+        market('past', 80, 90),
+        market('gap', 90, 120),
+        market('covered', 80, 130),
+        market('missing', 10, 150),
+      ],
+      period,
+      {
+        async loadSeconds(dataset, start, end, after, limit, signal) {
+          checked.push(dataset);
+          expect([start, end, after, limit, signal?.aborted]).toEqual([
+            100,
+            106,
+            undefined,
+            1,
+            false,
+          ]);
+          if (dataset === 'missing-data') throw new Error('file missing');
+          return page(dataset === 'gap-data' ? [] : [candle(102)]);
+        },
+      },
+      new AbortController().signal,
+    );
+    expect(checked).toEqual(['gap-data', 'covered-data', 'missing-data']);
+    expect(result.unavailable.sort()).toEqual(['gap', 'missing', 'past']);
+    expect(result.failed).toEqual(['missing']);
+  });
+
+  test('waits for the slow feed, advances through missing seconds, and sends only real prices to each chart', async () => {
+    const data = deferred<HistoryPage>();
+    const frames = new Frames();
+    const engine = new SimulationEngine(
+      [a, b],
+      period,
+      {
+        async loadSeconds(id, start, end) {
+          if (id === b.datasetId) {
+            expect([start, end]).toEqual([104, 106]);
+            return data.promise;
+          }
+          expect([start, end]).toEqual([100, 102]);
+          return page([candle(100, 9), candle(102, 11)]);
+        },
+      },
+      frames,
+    );
+    const timeline: number[] = [];
+    const first: number[] = [];
+    const second: number[] = [];
+    engine.onSecond((time) => timeline.push(time));
+    engine.onCandles(
+      (bars) => first.push(...bars.map((bar) => bar.close)),
+      a.datasetId,
+    );
+    engine.onCandles(
+      (bars) => second.push(...bars.map((bar) => bar.close)),
+      b.datasetId,
+    );
+    const loading = engine.start();
+    await flush();
+    expect(timeline).toEqual([]);
+    data.resolve(page([candle(104, 410), candle(106, 412)]));
+    await loading;
+    frames.advance(3000);
+    expect(engine.getSnapshot()).toMatchObject({
+      time: 103,
+      status: 'playing',
+    });
+    expect(first).toEqual([9, 11]);
+    expect(second).toEqual([]);
+    frames.advance(3000);
+    expect(timeline).toEqual([100, 101, 102, 103, 104, 105, 106]);
+    expect(first).toEqual([9, 11]);
+    expect(second).toEqual([410, 412]);
+    expect(engine.getSnapshot()).toMatchObject({
+      time: 106,
+      status: 'finished',
+    });
+    engine.destroy();
+  });
+
+  test('resumes within a gap with bounded pages and an exclusive cursor, including subsecond records', async () => {
+    const frames = new Frames();
+    const quotes = source([
+      candle(104, 5),
+      candle(104.25, 6),
+      candle(104.5, 7),
+      candle(105, 8),
+      candle(106, 9),
+    ]);
+    const engine = SimulationEngine.restore(
+      [a, b],
+      period,
+      { ...quotes.repository, replayPageSize: 2 },
+      { time: 103, speed: 1, delivered: true, budget: 0 },
+      frames,
+    );
+    const received: Candle[] = [];
+    engine.onCandles((bars) => received.push(...bars), b.datasetId);
+    await engine.start();
+    expect(received).toEqual([]);
+    engine.play();
+    frames.advance(1000);
+    expect(received).toEqual([candle(104, 5)]);
+    await flush();
+    frames.advance(1000);
+    expect(received[1]).toEqual({
+      time: 105,
+      open: 5,
+      low: 4,
+      high: 10,
+      close: 8,
+    });
+    frames.advance(1000);
+    expect(received.at(-1)).toEqual(candle(106, 9));
+    expect(quotes.requests.map(({ after, limit }) => [after, limit])).toEqual([
+      [103, 2],
+      [104.25, 2],
+      [105, 2],
+    ]);
+    engine.destroy();
   });
 });
 

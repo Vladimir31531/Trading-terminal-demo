@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { CharacteristicMultiFilter } from '../src/components/CharacteristicMultiFilter';
+import { MultiValueFilter } from '../src/components/MultiValueFilter';
 import type { TradeCharacteristic } from '../src/domain/trade-characteristics';
 
 const characteristic: TradeCharacteristic = {
@@ -48,4 +49,25 @@ describe('custom characteristic multiselect trigger', () => {
     expect(html).toContain('aria-haspopup="dialog"');
     expect(html).not.toContain('<select');
   });
+});
+
+test('an explicit instrument selection shows only available tickers and never treats an empty list as all', () => {
+  const renderSelection = (ids: readonly string[]) =>
+    renderToStaticMarkup(
+      <MultiValueFilter
+        id="simulation-instruments"
+        name="Инструменты"
+        showSelected
+        options={['gold', 'eur', 'jpy']}
+        disabledOptions={['jpy']}
+        value={ids}
+        onChange={() => {}}
+        optionLabel={(id) => id.toUpperCase()}
+      />,
+    );
+  const selected = renderSelection(['gold', 'eur', 'jpy']);
+  expect(selected).toContain('GOLD, EUR');
+  expect(selected).not.toContain('JPY');
+  expect(renderSelection([])).toContain('Ничего не выбрано');
+  expect(renderSelection(['jpy'])).toContain('Ничего не выбрано');
 });

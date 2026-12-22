@@ -73,6 +73,36 @@ const writer = {
 };
 
 describe('current quote for a restored simulation', () => {
+  test('restores each instrument independently when the visible chart has no price', async () => {
+    const saved = recovered();
+    saved.instruments = [
+      instrument,
+      {
+        ...instrument,
+        id: 'oil',
+        ticker: 'OIL',
+        datasetId: 'oil-csv',
+        firstTime: 104,
+      },
+    ];
+    saved.trading.snapshot.activeInstrumentId = 'oil';
+    const hydrated = await hydrateRestoredTradingQuote(saved, {
+      async loadSeconds(datasetId) {
+        expect(datasetId).toBe(instrument.datasetId);
+        return { candles: [second], hasMore: false, hasNewer: false };
+      },
+    });
+    expect(hydrated.trading.snapshot.currentPrices).toEqual({ gold: 105 });
+    expect(hydrated.trading.snapshot.currentPrice).toBeUndefined();
+    expect(
+      await hydrateRestoredTradingQuote(hydrated, {
+        async loadSeconds() {
+          throw new Error('duplicate quote read');
+        },
+      }),
+    ).toBe(hydrated);
+  });
+
   test('restores a recovered session paused and immediately places limits using source Close rather than the trade exit', async () => {
     const saved = recovered();
     const requests: unknown[][] = [];

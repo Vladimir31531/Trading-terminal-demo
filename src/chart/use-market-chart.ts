@@ -283,7 +283,13 @@ export function useMarketChart(
       const markers = trading?.getSnapshot().markers ?? [];
       if (markers.length === markerCount) return;
       markerCount = markers.length;
-      tradeHistory.setMarkers(markers);
+      tradeHistory.setMarkers(
+        markers.filter(
+          (marker) =>
+            marker.instrumentId === undefined ||
+            marker.instrumentId === instrument.id,
+        ),
+      );
     };
     syncTradeMarkers();
     const unsubscribeTrading = trading?.subscribe(syncTradeMarkers);
@@ -910,7 +916,7 @@ export function useMarketChart(
         }
         if (drawings) manager.importJSON(drawings);
         initialized = true;
-        unsubscribeReplay = simulation?.onCandles(replay);
+        unsubscribeReplay = simulation?.onCandles(replay, instrument.datasetId);
         setCandle(bars.at(-1));
         setLoading(false);
       })

@@ -36,6 +36,34 @@ const characteristics: TradeCharacteristic[] = [
 ];
 
 describe('trade characteristic columns', () => {
+  test('shows saved tickers in the first column and one filter option per instrument', () => {
+    const html = renderToStaticMarkup(
+      <TradingSessionHistory
+        session={session}
+        trades={[
+          trade,
+          {
+            ...trade,
+            id: 'second',
+            ticket: 2,
+            instrumentId: 'eur',
+            ticker: 'EUR/USD',
+          },
+          { ...trade, id: 'third', ticket: 3 },
+        ]}
+        balanceHistory={[]}
+      />,
+    );
+    expect(html.indexOf('<span>Инструмент</span>')).toBeLessThan(
+      html.indexOf('<span>Время открытия UTC</span>'),
+    );
+    expect(html).toContain('Все инструменты');
+    expect(html.match(/value="gold">XAU\/USD<\/option>/g)).toHaveLength(1);
+    expect(html).toContain('value="eur">EUR/USD</option>');
+    expect(html).toContain('<tr><td>XAU/USD</td>');
+    expect(html).toContain('<tr><td>EUR/USD</td>');
+  });
+
   test('shows current columns, legacy dashes, and the original saved value after options change', () => {
     const html = renderToStaticMarkup(
       <TradingSessionHistory
@@ -89,7 +117,7 @@ describe('trade characteristic columns', () => {
         characteristics={characteristics}
       />,
     );
-    expect(html).toContain('colSpan="13"');
+    expect(html).toContain('colSpan="14"');
     expect(html).toContain('Закрытых сделок пока нет');
   });
 
@@ -150,7 +178,7 @@ describe('trade characteristic columns', () => {
         onDeleteTrade={async () => undefined}
       />,
     );
-    expect(html).toContain('colSpan="15"');
+    expect(html).toContain('colSpan="16"');
     expect(html).toContain('Закрытых сделок пока нет');
     expect(html).toContain('aria-label="Редактирование сделки"');
     expect(html).toContain('aria-label="Удаление сделки"');
@@ -166,7 +194,7 @@ describe('trade characteristic columns', () => {
         onDeleteTrade={async () => undefined}
       />,
     );
-    expect(html).toContain('colSpan="14"');
+    expect(html).toContain('colSpan="15"');
     expect(html).toContain('Закрытых сделок пока нет');
     expect(html).not.toContain('aria-label="Удалить сделку #');
   });
@@ -181,6 +209,7 @@ describe('trade characteristic columns', () => {
       />,
     );
     for (const label of [
+      'Инструмент',
       'Время открытия',
       'Время закрытия',
       'Тип',
