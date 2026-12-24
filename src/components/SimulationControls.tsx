@@ -1,17 +1,11 @@
 import { LoaderCircle, Pause, Play, Save, Square } from 'lucide-react';
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import type { SimulationEngine } from '../application/simulation-engine';
+import { utcTime } from '../chart/time-format';
 import { validateSimulationSpeed } from '../domain/simulation';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
-
-const utcTime = new Intl.DateTimeFormat('ru-RU', {
-  timeZone: 'UTC',
-  dateStyle: 'short',
-  timeStyle: 'medium',
-  hour12: false,
-});
 
 interface Props {
   engine: SimulationEngine;

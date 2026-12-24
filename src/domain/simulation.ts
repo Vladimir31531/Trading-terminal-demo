@@ -5,6 +5,8 @@ export interface SimulationSettings {
   startTime: number;
   endTime: number;
   speed: number;
+  /** First quoted UTC second across the selected instruments, if later than startTime. */
+  firstQuoteTime?: number;
 }
 
 export type SimulationStatus =
@@ -46,6 +48,13 @@ export function validateSimulationSettings(
     );
   if (settings.endTime <= settings.startTime)
     throw new Error('Конец симуляции должен быть позже её начала.');
+  if (
+    settings.firstQuoteTime !== undefined &&
+    (!Number.isSafeInteger(settings.firstQuoteTime) ||
+      settings.firstQuoteTime < settings.startTime ||
+      settings.firstQuoteTime > settings.endTime)
+  )
+    throw new Error('Время первой котировки вне периода симуляции.');
   if (
     instrument &&
     (settings.startTime < instrument.firstTime ||

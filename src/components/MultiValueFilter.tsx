@@ -13,6 +13,7 @@ type Props<T extends string | null> = {
   optionLabel: (option: T) => string;
   disabledOptions?: readonly T[];
   disabled?: boolean;
+  emptyLabel?: string;
 } & (
   | {
       showSelected: true;
@@ -34,6 +35,7 @@ export function MultiValueFilter<T extends string | null>({
   optionLabel,
   disabledOptions = [],
   disabled,
+  emptyLabel = 'Ничего не выбрано',
   showSelected,
   value,
   onChange,
@@ -47,12 +49,12 @@ export function MultiValueFilter<T extends string | null>({
   const selected =
     value === undefined
       ? available
-      : available.filter((option) => value.includes(option));
+      : value.filter((option) => available.includes(option));
   const allSelected =
     available.length > 0 && available.every((option) => draft.includes(option));
   const partlySelected = !allSelected && draft.length > 0;
   const label = showSelected
-    ? selected.map(optionLabel).join(', ') || 'Ничего не выбрано'
+    ? selected.map(optionLabel).join(', ') || emptyLabel
     : selected.length === available.length
       ? 'Все значения'
       : !selected.length
@@ -74,7 +76,9 @@ export function MultiValueFilter<T extends string | null>({
   );
 
   function apply() {
-    const next = available.filter((option) => draft.includes(option));
+    const next = showSelected
+      ? draft.filter((option) => available.includes(option))
+      : available.filter((option) => draft.includes(option));
     if (!showSelected && next.length === available.length) onChange(undefined);
     else onChange(next);
     setOpen(false);

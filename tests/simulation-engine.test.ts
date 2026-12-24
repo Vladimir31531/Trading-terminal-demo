@@ -1,6 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 import type { MarketRepository } from '../src/application/market-repository';
-import { checkSimulationAvailability } from '../src/application/simulation-availability';
+import {
+  checkSimulationAvailability,
+  selectSimulationInstruments,
+} from '../src/application/simulation-availability';
 import {
   SimulationEngine,
   type SimulationScheduler,
@@ -103,6 +106,9 @@ describe('simulation settings and replay aggregation', () => {
 
   test.each([
     { startTime: Number.NaN },
+    { firstQuoteTime: 99 },
+    { firstQuoteTime: 1001 },
+    { firstQuoteTime: 101.5 },
     { endTime: Number.POSITIVE_INFINITY },
     { startTime: 99 },
     { endTime: 1001 },
@@ -180,6 +186,103 @@ describe('shared UTC replay', () => {
     }
   });
 
+  test('manual picks replace the current chart, retaining pick order on equal quotes', () => {
+    const current = market('gold', 200, 300);
+    const catalog = [current, a, b];
+    expect(selectSimulationInstruments(catalog, current, undefined)).toEqual([
+      current,
+    ]);
+    expect(selectSimulationInstruments(catalog, current, [])).toEqual([]);
+    expect(selectSimulationInstruments(catalog, current, ['b', 'a'])).toEqual([
+      b,
+      a,
+    ]);
+    expect(
+      selectSimulationInstruments(catalog, current, ['b', 'gold']),
+    ).toEqual([b, current]);
+  });
+
+  test('opens the first quoted selection, skips only the empty lead-in and preserves the requested range', async () => {
+    const late = market('eur', 104, 110);
+    const early = market('btc', 101.5, 105);
+    const other = market('gold', 100, 120);
+    const catalog = [other, late, early];
+    const selected = selectSimulationInstruments(catalog, other, [
+      'eur',
+      'btc',
+    ]);
+    const repository = {
+      async loadSeconds(id: string) {
+        return page([candle(id === early.datasetId ? 101.5 : 104)]);
+      },
+    };
+    const availability = await checkSimulationAvailability(
+      catalog,
+      period,
+      repository,
+      new AbortController().signal,
+    );
+    const { participants, firstQuoteTime } =
+      availability.prepareStart(selected);
+    expect(participants).toEqual([early, late]);
+    expect(firstQuoteTime).toBe(102);
+    const frames = new Frames();
+    const engine = new SimulationEngine(
+      participants,
+      { ...period, firstQuoteTime },
+      repository,
+      frames,
+    );
+    const seconds: number[] = [];
+    const quotes: number[] = [];
+    engine.onSecond((time) => seconds.push(time));
+    engine.onCandle((bar) => quotes.push(bar.time));
+    await engine.start();
+    expect(engine.getSnapshot().time).toBe(102);
+    expect(engine.settings.startTime).toBe(100);
+    expect(quotes).toEqual([101.5]);
+    frames.advance(2000);
+    expect(seconds).toEqual([102, 103, 104]);
+    engine.destroy();
+  });
+
+  test('saving before the first tick retains the first quote, saving later retains the exact cursor', async () => {
+    const config = { ...period, firstQuoteTime: 104 };
+    const { repository } = source([candle(104), candle(106)]);
+    const frames = new Frames();
+    const initial = new SimulationEngine([b], config, repository, frames);
+    initial.pause();
+    await initial.start();
+    const saved = initial.exportCheckpoint();
+    initial.destroy();
+    const resumed = SimulationEngine.restore(
+      [b],
+      config,
+      repository,
+      saved,
+      frames,
+    );
+    await resumed.start();
+    resumed.play();
+    expect(resumed.getSnapshot().time).toBe(104);
+    frames.advance(1000);
+    const between = resumed.exportCheckpoint();
+    resumed.destroy();
+    const again = SimulationEngine.restore(
+      [b],
+      config,
+      repository,
+      between,
+      frames,
+    );
+    await again.start();
+    again.play();
+    expect(again.getSnapshot().time).toBe(105);
+    frames.advance(1000);
+    expect(again.getSnapshot().time).toBe(106);
+    again.destroy();
+  });
+
   test('checks interior gaps with a single record and keeps other markets available when a file is missing', async () => {
     const checked: string[] = [];
     const result = await checkSimulationAvailability(
@@ -208,9 +311,21 @@ describe('shared UTC replay', () => {
       },
       new AbortController().signal,
     );
-    expect(checked).toEqual(['gap-data', 'covered-data', 'missing-data']);
+    expect(checked).toEqual([
+      'a-data',
+      'gap-data',
+      'covered-data',
+      'missing-data',
+    ]);
     expect(result.unavailable.sort()).toEqual(['gap', 'missing', 'past']);
     expect(result.failed).toEqual(['missing']);
+    const covered = market('covered', 80, 130);
+    expect(
+      result.prepareStart([b, covered, a, market('gap', 90, 120)]),
+    ).toEqual({
+      participants: [covered, b, a],
+      firstQuoteTime: 102,
+    });
   });
 
   test('waits for the slow feed, advances through missing seconds, and sends only real prices to each chart', async () => {

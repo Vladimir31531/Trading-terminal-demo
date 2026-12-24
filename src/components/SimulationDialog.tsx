@@ -1,7 +1,11 @@
 import { LoaderCircle, Play } from 'lucide-react';
 import { type FormEvent, useEffect, useState } from 'react';
 import type { MarketRepository } from '../application/market-repository';
-import { checkSimulationAvailability } from '../application/simulation-availability';
+import {
+  checkSimulationAvailability,
+  selectSimulationInstruments,
+} from '../application/simulation-availability';
+import { utcTime } from '../chart/time-format';
 import type { Instrument } from '../domain/market';
 import {
   type SimulationSettings,
@@ -55,11 +59,13 @@ export function SimulationDialog({
   const [balance, setBalance] = useState('1000');
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
-  const [selectedIds, setSelectedIds] = useState<readonly string[]>([
-    instrument.id,
-  ]);
+  const [selectedIds, setSelectedIds] = useState<readonly string[]>();
   const startTime = dateTimeTimestamp(start);
-  const selected = instruments.filter((item) => selectedIds.includes(item.id));
+  const selected = selectSimulationInstruments(
+    instruments,
+    instrument,
+    selectedIds,
+  );
   const endTime = toEnd
     ? Math.ceil(
         selected.length
@@ -79,6 +85,8 @@ export function SimulationDialog({
     validPeriod &&
     (availability?.startTime !== startTime || availability.endTime !== endTime);
   const disabledIds = availability?.unavailable ?? [];
+  const plan =
+    validPeriod && !checking ? availability?.prepareStart(selected) : undefined;
 
   useEffect(() => {
     if (!open || !validPeriod) {
@@ -115,13 +123,13 @@ export function SimulationDialog({
   useEffect(() => {
     if (!open) return;
     setStart(dateTimeValue(instrument.firstTime));
-    setSelectedIds([instrument.id]);
+    setSelectedIds(undefined);
     setEnd(dateTimeValue(instrument.lastTime));
     setToEnd(true);
     setSpeed('1');
     setBalance('1000');
     setError(undefined);
-  }, [open, instrument.id, instrument.firstTime, instrument.lastTime]);
+  }, [open, instrument.firstTime, instrument.lastTime]);
 
   async function startSimulation(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -130,16 +138,14 @@ export function SimulationDialog({
       startTime,
       endTime,
       speed: Number(speed),
+      ...(plan &&
+        plan.firstQuoteTime > startTime && {
+          firstQuoteTime: plan.firstQuoteTime,
+        }),
     };
     try {
       if (checking) return;
-      const participants = selected.filter(
-        (item) => !disabledIds.includes(item.id),
-      );
-      participants.sort(
-        (a, b) =>
-          Number(b.id === instrument.id) - Number(a.id === instrument.id),
-      );
+      const participants = plan?.participants ?? [];
       validateSimulationInstruments(settings, participants);
       const initialBalance = Number(balance);
       validateInitialBalance(initialBalance);
@@ -224,12 +230,27 @@ export function SimulationDialog({
               optionLabel={(id) =>
                 instruments.find((item) => item.id === id)?.ticker ?? id
               }
-              value={selectedIds}
-              onChange={setSelectedIds}
+              value={selectedIds ?? []}
+              emptyLabel={
+                selectedIds === undefined &&
+                !disabledIds.includes(instrument.id)
+                  ? `По умолчанию — ${instrument.ticker}`
+                  : undefined
+              }
+              onChange={(ids) => {
+                setSelectedIds(ids);
+                setError(undefined);
+              }}
               disabledOptions={disabledIds}
               disabled={busy || checking || !validPeriod}
               showSelected
             />
+            {plan && plan.firstQuoteTime > startTime && (
+              <p className="simulation-help mt-1 text-xs text-muted-foreground">
+                Первая котировка — {plan.participants[0].ticker},{' '}
+                {utcTime.format(plan.firstQuoteTime * 1000)} UTC.
+              </p>
+            )}
             {validPeriod &&
               !checking &&
               Boolean(availability?.failed.length) && (

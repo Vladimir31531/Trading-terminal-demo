@@ -20,6 +20,7 @@ import {
 import type { MarketRepository } from '../application/market-repository';
 import type { SimulationEngine } from '../application/simulation-engine';
 import type { TradingEngine } from '../application/trading-engine';
+import { utcTime } from '../chart/time-format';
 import { useMarketChart } from '../chart/use-market-chart';
 import type { Instrument, Timeframe } from '../domain/market';
 import type { TradeOrder, TradingSnapshot } from '../domain/trading';
@@ -396,9 +397,13 @@ export function MarketChart({
           !state.error &&
           (outsideHistory || state.loadedCount === 0) && (
             <div className="chart-loading">
-              {simulation
-                ? 'Для этого инструмента сейчас нет котировок.'
-                : 'В этом файле нет свечей.'}
+              {!simulation
+                ? 'В этом файле нет свечей.'
+                : tradingState.currentTime < instrument.firstTime
+                  ? `Первая котировка ${instrument.ticker} — ${utcTime.format(Math.ceil(instrument.firstTime) * 1000)} UTC.`
+                  : outsideHistory
+                    ? `Последняя котировка ${instrument.ticker} — ${utcTime.format(Math.ceil(instrument.lastTime) * 1000)} UTC.`
+                    : 'Для этого инструмента сейчас нет котировок.'}
             </div>
           )}
         {state.tool && (

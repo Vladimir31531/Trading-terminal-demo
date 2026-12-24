@@ -4,6 +4,13 @@ import {
   type Time,
 } from 'lightweight-charts';
 
+export const utcTime = new Intl.DateTimeFormat('ru-RU', {
+  timeZone: 'UTC',
+  dateStyle: 'short',
+  timeStyle: 'medium',
+  hour12: false,
+});
+
 function timestamp(time: Time): number {
   if (typeof time === 'number') return time * 1000;
   if (typeof time === 'string') return Date.parse(time);

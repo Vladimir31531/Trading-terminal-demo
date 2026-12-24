@@ -175,6 +175,17 @@ export class SimulationEngine {
   start(): Promise<void> {
     if (this.started) return this.preparation ?? Promise.resolve();
     if (this.disposed) return Promise.resolve();
+    // Only a new shared replay can skip the empty prefix. The exclusive cursor
+    // keeps subsecond quotes and leaves saved checkpoints and later gaps intact.
+    const { firstQuoteTime, startTime } = this.settings;
+    if (
+      this.instruments &&
+      this.after === undefined &&
+      firstQuoteTime !== undefined &&
+      firstQuoteTime > startTime
+    ) {
+      this.after = firstQuoteTime - 1;
+    }
     this.started = true;
     this.preparation = this.fetchPage();
     return this.preparation;
