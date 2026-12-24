@@ -3,6 +3,7 @@ import {
   getCloudPreferences,
   initializeCloudPreferences,
   saveCloudPreferences,
+  waitForPreferenceWrites,
 } from '../src/infrastructure/cloud-preferences';
 
 const originalFetch = globalThis.fetch;
@@ -35,28 +36,42 @@ describe('cloud preference persistence', () => {
       init?: RequestInit,
     ) => {
       if (!init?.method)
-        return Response.json({ timeZone: 'UTC', pointValues: { eur: '0.1' } });
+        return Response.json({
+          timeZone: 'UTC',
+          pointValues: { eur: '0.1' },
+          tradeVolumes: { gold: '0.05' },
+        });
       writes.push(JSON.parse(String(init.body)));
       if (writes.length === 1) await firstRequest;
       return new Response(null, { status: 204 });
     }) as unknown as typeof fetch;
     await initializeCloudPreferences();
     const first = saveCloudPreferences({ pointValues: { gold: '2' } });
-    const second = saveCloudPreferences({ pointValues: { gold: '2.75' } });
+    const second = saveCloudPreferences({
+      pointValues: { gold: '2.75' },
+      tradeVolumes: { eur: '0.12' },
+    });
     const third = saveCloudPreferences({ timeZone: 'Europe/Chisinau' });
+    let readyToResume = false;
+    const waiting = waitForPreferenceWrites().then(() => {
+      readyToResume = true;
+    });
     await Promise.resolve();
     await Promise.resolve();
     expect(writes).toHaveLength(1);
+    expect(readyToResume).toBe(false);
     releaseFirst();
-    await Promise.all([first, second, third]);
+    await Promise.all([first, second, third, waiting]);
+    expect(readyToResume).toBe(true);
     expect(writes).toEqual([
       { pointValues: { gold: '2' } },
-      { pointValues: { gold: '2.75' } },
+      { pointValues: { gold: '2.75' }, tradeVolumes: { eur: '0.12' } },
       { timeZone: 'Europe/Chisinau' },
     ]);
     expect(getCloudPreferences()).toEqual({
       timeZone: 'Europe/Chisinau',
       pointValues: { eur: '0.1', gold: '2.75' },
+      tradeVolumes: { gold: '0.05', eur: '0.12' },
     });
   });
 

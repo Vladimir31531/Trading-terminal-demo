@@ -4,6 +4,7 @@ import { MAX_CACHED_CANDLES } from '../src/chart/history-window';
 import {
   loadLatestHistory,
   loadViewportHistory,
+  scaledPriceRange,
   type TimeRange,
   viewportLogicalRange,
 } from '../src/chart/viewport';
@@ -46,6 +47,45 @@ function repositoryFor(candles: Candle[]) {
   };
   return { repository, calls };
 }
+
+describe('shared zoom on instrument switches', () => {
+  test('manual price zoom uses each chart’s own price range and center', () => {
+    expect(scaledPriceRange({ from: 3_800, to: 3_900 }, 2)).toEqual({
+      from: 3_750,
+      to: 3_950,
+    });
+    const forex = scaledPriceRange({ from: 1.1, to: 1.12 }, 2);
+    expect(forex.from).toBeCloseTo(1.09);
+    expect(forex.to).toBeCloseTo(1.13);
+    expect(scaledPriceRange({ from: 20, to: 40 }, 0.5)).toEqual({
+      from: 25,
+      to: 35,
+    });
+  });
+
+  test.each([
+    [20, 800],
+    [1_001.5, 1_002],
+    [1_800, 1_800],
+    [5_000, MAX_CACHED_CANDLES],
+  ])(
+    'loads the latest history for %i visible bars within cache limits',
+    async (visible, count) => {
+      const candles = minuteBars(0, 6_000);
+      const { repository, calls } = repositoryFor(candles);
+      const result = await loadViewportHistory(
+        repository,
+        'other',
+        '1m',
+        undefined,
+        visible,
+      );
+      expect(result.candles).toHaveLength(count);
+      expect(result.candles.at(-1)).toEqual(candles.at(-1));
+      expect(calls.length).toBeLessThanOrEqual(2);
+    },
+  );
+});
 
 describe('history for a retained timeframe viewport', () => {
   test('catching up to replay retains a wide window using bounded service pages', async () => {

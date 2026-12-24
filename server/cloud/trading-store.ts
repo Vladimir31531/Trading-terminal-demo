@@ -415,6 +415,18 @@ function checkpointValue(value: unknown, legacy = false): SavedSimulation {
           instrument.datasetId,
         );
   const byId = new Map(instruments.map((item) => [item.id, item]));
+  if (data.tradeVolumes !== undefined) {
+    check(
+      Object.entries(object(data.tradeVolumes)).every(
+        ([key, value]) =>
+          byId.has(key) &&
+          typeof value === 'string' &&
+          Number.isFinite(Number(value)) &&
+          Number(value) > 0,
+      ),
+      'Некорректные объёмы сделок инструментов.',
+    );
+  }
   if (data.instruments === undefined) {
     try {
       validateSimulationSettings(

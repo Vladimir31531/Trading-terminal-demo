@@ -11,6 +11,7 @@ import {
 import {
   Fragment,
   type Ref,
+  type RefObject,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -22,6 +23,7 @@ import type { SimulationEngine } from '../application/simulation-engine';
 import type { TradingEngine } from '../application/trading-engine';
 import { utcTime } from '../chart/time-format';
 import { useMarketChart } from '../chart/use-market-chart';
+import type { ChartZoom } from '../chart/viewport';
 import type { Instrument, Timeframe } from '../domain/market';
 import type { TradeOrder, TradingSnapshot } from '../domain/trading';
 import { ChartRuler } from './ChartRuler';
@@ -44,6 +46,7 @@ const emptyTradingSnapshot: TradingSnapshot = {
 
 interface Props {
   ref?: Ref<MarketChartHandle>;
+  zoom: RefObject<ChartZoom>;
   instrument: Instrument;
   timeframe: Timeframe;
   timeZone?: string;
@@ -59,6 +62,7 @@ export interface MarketChartHandle {
 
 export function MarketChart({
   ref,
+  zoom,
   instrument,
   timeframe,
   timeZone = 'UTC',
@@ -90,6 +94,7 @@ export function MarketChart({
     instrument,
     timeframe,
     repository,
+    zoom,
     simulation,
     trading,
     tradeVolume,
@@ -377,7 +382,12 @@ export function MarketChart({
               {state.tradeError ?? tradingState.error ?? tradeActionError}
             </div>
           )}
-          {state.measurement && <ChartRuler measurement={state.measurement} />}
+          {state.measurement && (
+            <ChartRuler
+              measurement={state.measurement}
+              pointSize={instrument.pointSize}
+            />
+          )}
         </div>
         {state.loading && (
           <div className="chart-loading" role="status">

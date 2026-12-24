@@ -4,10 +4,16 @@ import {
   type RulerMeasurement,
 } from '../chart/ruler';
 
-export function ChartRuler({ measurement }: { measurement: RulerMeasurement }) {
+export function ChartRuler({
+  measurement,
+  pointSize,
+}: {
+  measurement: RulerMeasurement;
+  pointSize: number;
+}) {
   const { start, end, width, height, minMove } = measurement;
   const label = formatPriceDistance(
-    priceDistance(start.price, end.price, minMove),
+    priceDistance(start.price, end.price, minMove, pointSize),
   );
   const left = Math.min(start.x, end.x);
   const top = Math.min(start.y, end.y);

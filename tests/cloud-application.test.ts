@@ -173,7 +173,8 @@ describe.skipIf(!localDatabase)(
         )
       ).json();
       for (const change of [
-        { pointValues: { gold: '2.75' } },
+        { pointValues: { gold: '2.75' }, tradeVolumes: { eur: '0.07' } },
+        { tradeVolumes: { gold: '0.13' } },
         { timeZone: 'UTC', pointValues: { eur: '0.1' } },
       ]) {
         const response = await cloudFetch(
@@ -199,7 +200,32 @@ describe.skipIf(!localDatabase)(
         ...initial,
         timeZone: 'UTC',
         pointValues: { ...initial.pointValues, gold: '2.75', eur: '0.1' },
+        tradeVolumes: { ...initial.tradeVolumes, gold: '0.13', eur: '0.07' },
       });
+    });
+
+    test('rejects invalid lot preferences before writing any of the changes', async () => {
+      for (const tradeVolumes of [
+        [],
+        { gold: '0' },
+        { eur: '-1' },
+        { eur: 'Infinity' },
+        { gold: 1 },
+      ]) {
+        const response = await cloudFetch(
+          new Request(`${origin}/api/preferences`, {
+            method: 'PUT',
+            headers: {
+              Cookie: cookie,
+              Origin: origin,
+              'Content-Type': 'application/json',
+              'X-Terminal-Client': 'web',
+            },
+            body: JSON.stringify({ tradeVolumes }),
+          }),
+        );
+        expect(response.status).toBe(400);
+      }
     });
 
     test('does not allow public registration', async () => {

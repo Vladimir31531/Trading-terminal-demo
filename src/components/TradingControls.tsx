@@ -1,25 +1,21 @@
 import { useCallback, useState, useSyncExternalStore } from 'react';
 import type { TradingEngine } from '../application/trading-engine';
 import type { TradeSide } from '../domain/trading';
+import type { TradeInputs } from '../infrastructure/trading-preferences';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
 
 interface Props {
   engine: TradingEngine;
-  volume: string;
-  onVolumeChange: (value: string) => void;
-  pointValue: string;
-  onPointValueChange: (value: string) => void;
+  inputs: TradeInputs;
+  onChange: (field: keyof TradeInputs, value: string) => void;
 }
 
-export function TradingControls({
-  engine,
-  volume,
-  onVolumeChange,
-  pointValue,
-  onPointValueChange,
-}: Props) {
+export function TradingControls({ engine, inputs, onChange }: Props) {
+  // A partially typed number belongs only to the current chart.
+  const [draft, setDraft] = useState<Partial<TradeInputs>>({});
+  const { volume, pointValue } = { ...inputs, ...draft };
   const [error, setError] = useState<string>();
   const subscribe = useCallback(
     (listener: () => void) => engine.subscribe(listener),
@@ -43,12 +39,20 @@ export function TradingControls({
     }
   }
 
-  function updatePointValue(value: string) {
+  function update(field: keyof TradeInputs, value: string) {
     try {
       const parsed = Number(value);
-      if (value.trim() && Number.isFinite(parsed) && parsed > 0)
-        engine.setPointValuePer001(parsed);
-      onPointValueChange(value);
+      const valid = Number.isFinite(parsed) && parsed > 0;
+      setDraft((previous) => {
+        if (!valid) return { ...previous, [field]: value };
+        if (!(field in previous)) return previous;
+        const next = { ...previous };
+        delete next[field];
+        return next;
+      });
+      if (!valid) return;
+      if (field === 'pointValue') engine.setPointValuePer001(parsed);
+      onChange(field, value);
       setError(undefined);
     } catch (cause) {
       setError(
@@ -58,7 +62,13 @@ export function TradingControls({
   }
 
   return (
-    <fieldset className="trading-controls" aria-label="Торговля">
+    <fieldset
+      className="trading-controls"
+      aria-label="Торговля"
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setDraft({});
+      }}
+    >
       <div className="trade-control-field">
         <Label htmlFor="trade-volume">Лот</Label>
         <Input
@@ -68,7 +78,7 @@ export function TradingControls({
           step="0.01"
           value={volume}
           aria-label="Объём сделки в лотах"
-          onChange={(event) => onVolumeChange(event.target.value)}
+          onChange={(event) => update('volume', event.target.value)}
           disabled={snapshot.finished}
         />
       </div>
@@ -97,7 +107,7 @@ export function TradingControls({
           step="any"
           value={pointValue}
           aria-label="Цена 1 пункта для 0,01 лота"
-          onChange={(event) => updatePointValue(event.target.value)}
+          onChange={(event) => update('pointValue', event.target.value)}
           disabled={snapshot.finished}
         />
       </div>

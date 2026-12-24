@@ -11,6 +11,21 @@ export interface TimeRange {
   to: number;
 }
 
+/** Shared across instruments, without carrying over absolute prices or dates. */
+export interface ChartZoom {
+  barSpacing?: number;
+  priceSpanRatio?: number;
+}
+
+export function scaledPriceRange(
+  range: { from: number; to: number },
+  ratio: number,
+) {
+  const center = (range.to + range.from) / 2;
+  const halfSpan = ((range.to - range.from) * ratio) / 2;
+  return { from: center - halfSpan, to: center + halfSpan };
+}
+
 /** Fill the requested live window using pages within the service's size limit. */
 export async function loadLatestHistory(
   repository: Pick<MarketRepository, 'loadCandles'>,
@@ -48,8 +63,15 @@ export async function loadViewportHistory(
   datasetId: string,
   timeframe: Timeframe,
   range?: TimeRange,
+  visibleBars = INITIAL_PAGE_SIZE,
 ): Promise<HistoryPage> {
-  if (!range) return loadLatestHistory(repository, datasetId, timeframe);
+  if (!range) {
+    const count = Math.min(
+      MAX_CACHED_CANDLES,
+      Math.max(INITIAL_PAGE_SIZE, Math.ceil(visibleBars)),
+    );
+    return loadLatestHistory(repository, datasetId, timeframe, count);
+  }
 
   const anchor = candleStart((range.from + range.to) / 2, timeframe);
   const [older, newer] = await Promise.all([

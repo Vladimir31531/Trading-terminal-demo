@@ -229,6 +229,36 @@ describe('multi-instrument trading on one clock', () => {
     simulation.destroy();
   });
 
+  test('restored orders use current instrument sizes and prices without changing their lots or the saved session', async () => {
+    const { simulation, trading, frames, session, instrument, history } =
+      createHarness(1000, 'multi', quotes);
+    await simulation.start();
+    trading.placeLimit('buy', 99.5, 0.03);
+    trading.selectInstrument('instrument-2');
+    trading.openMarket('buy', 0.07);
+    frames.advance(1000);
+    simulation.pause();
+    const saved = await trading.checkpoint();
+    const resumed = TradingEngine.restore(session, instrument, history, saved);
+    resumed.setPointValuePer001(2.5, 'instrument-1', 0.5);
+    resumed.setPointValuePer001(0.4, 'instrument-2', 0.25);
+    resumed.selectInstrument('instrument-1');
+    const [limit, market] = resumed.getSnapshot().orders;
+    expect(limit.volume).toBe(0.03);
+    expect(limit.profit).toBeCloseTo(7.5);
+    expect(market.volume).toBe(0.07);
+    expect(market.profit).toBeCloseTo(22.4);
+    expect(session.instruments?.map((item) => item.pointSize)).toEqual([
+      0.1, 0.5,
+    ]);
+    expect(saved.pointValues).toEqual({ 'instrument-1': 5, 'instrument-2': 1 });
+    expect((await resumed.checkpoint()).pointValues).toEqual({
+      'instrument-1': 2.5,
+      'instrument-2': 0.4,
+    });
+    simulation.destroy();
+  });
+
   test('queues simultaneous exits from different markets before pausing the common clock', async () => {
     const { simulation, trading, frames, closedTrades, balanceEntries } =
       createHarness(1000, 'multi', quotes);

@@ -13,7 +13,13 @@ import {
   makeCoords,
   type OHLC,
 } from 'lightweight-charts-drawing';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 import type { MarketRepository } from '../application/market-repository';
 import type { SimulationEngine } from '../application/simulation-engine';
 import type { TradingEngine } from '../application/trading-engine';
@@ -39,8 +45,10 @@ import type { RulerMeasurement } from './ruler';
 import { createChartTimeFormatters } from './time-format';
 import { TradeHistory, type TradeHistoryLayout } from './trade-history';
 import {
+  type ChartZoom,
   loadLatestHistory,
   loadViewportHistory,
+  scaledPriceRange,
   type TimeRange,
   viewportLogicalRange,
 } from './viewport';
@@ -108,6 +116,7 @@ export function useMarketChart(
   instrument: Instrument,
   timeframe: Timeframe,
   repository: MarketRepository,
+  zoom: RefObject<ChartZoom>,
   simulation?: SimulationEngine,
   trading?: TradingEngine,
   tradeVolume = 0.01,
@@ -165,6 +174,7 @@ export function useMarketChart(
       };
     }
     const initialRange = viewport.current.range;
+    const sharedZoom = zoom.current;
     let disposed = false;
     let bars: Candle[] = [];
     let chartBars: OHLC[] = [];
@@ -245,7 +255,7 @@ export function useMarketChart(
         timeVisible: true,
         secondsVisible: false,
         rightOffset: 5,
-        barSpacing: 9,
+        barSpacing: sharedZoom.barSpacing ?? 9,
         shiftVisibleRangeOnNewBar: false,
         tickMarkFormatter: timeFormatters.tickMarkFormatter,
       },
@@ -268,6 +278,8 @@ export function useMarketChart(
       wickDownColor: '#000000',
       priceLineColor: '#737373',
     });
+    const priceScale = series.priceScale();
+    let autoPriceSpan: number | undefined;
     const tradeHistory = new TradeHistory(
       chart,
       timeframe,
@@ -374,7 +386,7 @@ export function useMarketChart(
     };
     const showLatest = () => {
       if (!bars.length) return;
-      series.priceScale().applyOptions({ autoScale: true });
+      priceScale.setAutoScale(true);
       previousRange = {
         from: Math.max(-5, bars.length - VISIBLE_BARS),
         to: bars.length + 5,
@@ -385,6 +397,28 @@ export function useMarketChart(
         to: bars[bars.length - 1].time,
       };
       chart.timeScale().setVisibleLogicalRange(previousRange);
+    };
+    const showInitialView = () => {
+      if (!bars.length) return;
+      if (sharedZoom.barSpacing === undefined) return showLatest();
+      // The chart was created with the requested spacing. Fitting the available
+      // bars here would zoom in when this instrument has only a short history.
+      const scale = chart.timeScale();
+      previousRange = scale.getVisibleLogicalRange();
+      const visible = scale.getVisibleRange();
+      if (
+        visible &&
+        typeof visible.from === 'number' &&
+        typeof visible.to === 'number'
+      )
+        viewport.current.range = { from: visible.from, to: visible.to };
+      const prices = priceScale.getVisibleRange();
+      if (prices && sharedZoom.priceSpanRatio) {
+        autoPriceSpan = prices.to - prices.from;
+        priceScale.setVisibleRange(
+          scaledPriceRange(prices, sharedZoom.priceSpanRatio),
+        );
+      }
     };
     const loadPage = async (direction: HistoryDirection) => {
       if (
@@ -618,7 +652,7 @@ export function useMarketChart(
           )
             viewport.current.range = { from: visible.from, to: visible.to };
         }
-      } else showLatest();
+      } else showInitialView();
       setCandle(bars.at(-1));
       syncTradeMarkers();
       manager.redraw();
@@ -763,6 +797,11 @@ export function useMarketChart(
     };
     const startGesture = (event: PointerEvent) => {
       if (event.button === 0) {
+        // The library switches to manual scaling on the first price-axis drag.
+        if (priceScale.options().autoScale) {
+          const prices = priceScale.getVisibleRange();
+          if (prices) autoPriceSpan = prices.to - prices.from;
+        }
         activePointers.add(event.pointerId);
         if (simulation) navigateViewport();
       }
@@ -870,6 +909,7 @@ export function useMarketChart(
           instrument.datasetId,
           timeframe,
           initialRange,
+          sharedZoom.barSpacing && host.clientWidth / sharedZoom.barSpacing,
         );
         forming =
           simulation && page.hasNewer
@@ -912,7 +952,7 @@ export function useMarketChart(
           previousRange = range;
           scale.setVisibleLogicalRange(range);
         } else {
-          showLatest();
+          showInitialView();
         }
         if (drawings) manager.importJSON(drawings);
         initialized = true;
@@ -929,6 +969,18 @@ export function useMarketChart(
 
     return () => {
       if (initialized && viewportInteraction) rememberViewport();
+      if (
+        initialized &&
+        bars.length &&
+        chart.timeScale().getVisibleLogicalRange()
+      ) {
+        sharedZoom.barSpacing = chart.timeScale().options().barSpacing;
+        const prices = priceScale.getVisibleRange();
+        sharedZoom.priceSpanRatio =
+          !priceScale.options().autoScale && prices && autoPriceSpan
+            ? (prices.to - prices.from) / autoPriceSpan
+            : undefined;
+      }
       disposed = true;
       operation.abort();
       unsubscribeReplay?.();
@@ -964,6 +1016,7 @@ export function useMarketChart(
     instrument.pricePrecision,
     timeframe,
     repository,
+    zoom,
     revision,
     simulation,
     trading,

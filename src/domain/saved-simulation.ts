@@ -22,6 +22,8 @@ export interface SavedSimulation {
   trading: TradingCheckpoint;
   timeframe: Timeframe;
   tradeVolume: string;
+  /** Per-instrument defaults. Older snapshots only have the active chart's tradeVolume. */
+  tradeVolumes?: Record<string, string>;
   drawings?: string;
   savedAt: number;
 }

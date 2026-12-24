@@ -1130,6 +1130,7 @@ integration('cloud trading history PostgreSQL transactions', () => {
     snapshot.activeInstrumentId = gold.id;
     snapshot.currentPrices = { silver: 4000.5 };
     saved.trading.pointValues = { gold: 1, silver: 2.5 };
+    saved.tradeVolumes = { gold: '0.01', silver: '0.07' };
     snapshot.orders = instruments.map((item, index) => ({
       id: `limit-${item.id}`,
       ticket: index + 1,
@@ -1172,7 +1173,15 @@ integration('cloud trading history PostgreSQL transactions', () => {
       ...saved,
       instruments: [gold, { ...silver, datasetId: 'another' }],
     };
-    for (const invalid of [foreignOrder, stalePrice, foreignCsv]) {
+    const invalidLot = { ...saved, tradeVolumes: { silver: '-1' } };
+    const foreignLot = { ...saved, tradeVolumes: { other: '0.02' } };
+    for (const invalid of [
+      foreignOrder,
+      stalePrice,
+      foreignCsv,
+      invalidLot,
+      foreignLot,
+    ]) {
       expect(await rejected(store.saveSimulation(invalid))).toMatchObject({
         status: 400,
       });

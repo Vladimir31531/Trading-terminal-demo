@@ -18,7 +18,7 @@ export interface PriceDistance {
 }
 
 const pointFormat = new Intl.NumberFormat('ru-RU', {
-  maximumFractionDigits: 0,
+  maximumFractionDigits: 8,
 });
 const percentFormat = new Intl.NumberFormat('ru-RU', {
   maximumFractionDigits: 4,
@@ -28,6 +28,7 @@ export function priceDistance(
   start: number,
   end: number,
   minMove: number,
+  pointSize = minMove,
 ): PriceDistance {
   const ticks = (price: number) => {
     const value = price / minMove;
@@ -35,11 +36,13 @@ export function priceDistance(
     return Math.round(value + Number.EPSILON * Math.abs(value));
   };
   const startTicks = ticks(start);
-  const points = Math.abs(ticks(end) - startTicks);
+  const tickDistance = Math.abs(ticks(end) - startTicks);
   return {
-    points,
+    points: tickDistance * (minMove / pointSize),
     percent:
-      startTicks === 0 ? undefined : (points / Math.abs(startTicks)) * 100,
+      startTicks === 0
+        ? undefined
+        : (tickDistance / Math.abs(startTicks)) * 100,
   };
 }
 

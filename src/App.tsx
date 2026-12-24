@@ -23,6 +23,7 @@ import { hydrateRestoredTradingQuote } from './application/restore-trading-quote
 import { SimulationEngine } from './application/simulation-engine';
 import { withSimulationDrawings } from './application/simulation-market-repository';
 import { TradingEngine } from './application/trading-engine';
+import type { ChartZoom } from './chart/viewport';
 import { ChartTimeZoneSelect } from './components/ChartTimeZoneSelect';
 import { DeleteInstrumentDialog } from './components/DeleteInstrumentDialog';
 import { InstrumentDialog } from './components/InstrumentDialog';
@@ -37,6 +38,7 @@ import { Button } from './components/ui/button';
 import { useSimulationShortcuts } from './components/use-simulation-shortcuts';
 import { type Instrument, TIMEFRAMES, type Timeframe } from './domain/market';
 import type {
+  SavedSimulation,
   SavedSimulationSummary,
   SessionRecovery,
 } from './domain/saved-simulation';
@@ -52,12 +54,29 @@ import {
 } from './domain/trading';
 import { loadChartTimeZone } from './infrastructure/chart-preferences';
 import { isCloudMode } from './infrastructure/cloud-api';
+import { waitForPreferenceWrites } from './infrastructure/cloud-preferences';
 import { marketRepository } from './infrastructure/market-repository';
 import { tradingHistory } from './infrastructure/trading-history';
 import {
-  loadPointValue,
+  loadTradeInputs,
   savePointValue,
+  saveTradeVolume,
+  type TradeInputs,
 } from './infrastructure/trading-preferences';
+
+function configureTrading(
+  engine: TradingEngine,
+  instruments: Instrument[],
+  saved?: SavedSimulation,
+) {
+  const inputs = new Map<string, TradeInputs>();
+  for (const { id, pointSize } of instruments) {
+    const values = loadTradeInputs(id, saved);
+    engine.setPointValuePer001(Number(values.pointValue), id, pointSize);
+    inputs.set(id, values);
+  }
+  return inputs;
+}
 
 const numberFormat = new Intl.NumberFormat('ru-RU');
 function dateRange(instrument: Instrument, dateFormat: Intl.DateTimeFormat) {
@@ -99,18 +118,13 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
   const [recoveryError, setRecoveryError] = useState<string>();
   const sessionOperation = useRef(false);
   const chart = useRef<MarketChartHandle>(null);
+  const chartZoom = useRef<ChartZoom>({});
   const [page, setPage] = useState<'chart' | 'sessions'>('chart');
-  const [tradeVolume, setTradeVolume] = useState('0.01');
-  const [pointValues, setPointValues] = useState<ReadonlyMap<string, string>>(
-    () => new Map(),
-  );
-  const pointValue = useMemo(
-    () =>
-      selectedId
-        ? (pointValues.get(selectedId) ?? loadPointValue(selectedId))
-        : '1',
-    [selectedId, pointValues],
-  );
+  const [tradeInputs, setTradeInputs] = useState<
+    ReadonlyMap<string, TradeInputs>
+  >(() => new Map());
+  const inputs = selectedId ? tradeInputs.get(selectedId) : undefined;
+  const tradeVolume = inputs?.volume ?? '0.01';
   const selected = instruments.find((item) => item.id === selectedId);
   const inSession = (id: string) =>
     simulation?.instruments?.some((item) => item.id === id) ?? false;
@@ -216,10 +230,7 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
       simulationStartTime: settings.startTime,
     };
     const nextTrading = new TradingEngine(session, primary, tradingHistory);
-    for (const { id } of participants) {
-      const value = Number(pointValues.get(id) ?? loadPointValue(id));
-      nextTrading.setPointValuePer001(value, id);
-    }
+    const settingsByInstrument = configureTrading(nextTrading, participants);
     const next = new SimulationEngine(
       session.instruments ?? primary.datasetId,
       settings,
@@ -236,22 +247,28 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
     setSessionError(undefined);
     setDrawingSeed(undefined);
     setSelectedId(primary.id);
+    setTradeInputs(settingsByInstrument);
     setSimulationInstrument(primary);
     setTrading(nextTrading);
     setSimulation(next);
     next.start();
   }
 
-  async function updatePointValue(value: string) {
+  async function updateTradeInput(field: keyof TradeInputs, value: string) {
     if (!selectedId) return;
-    setPointValues((current) => new Map(current).set(selectedId, value));
+    setTradeInputs((current) => {
+      const previous = current.get(selectedId);
+      if (!previous) return current;
+      return new Map(current).set(selectedId, { ...previous, [field]: value });
+    });
     try {
-      await savePointValue(selectedId, value);
+      if (field === 'volume') await saveTradeVolume(selectedId, value);
+      else await savePointValue(selectedId, value);
     } catch (cause) {
       setSessionError(
         cause instanceof Error
           ? cause.message
-          : 'Не удалось сохранить цену пункта.',
+          : 'Не удалось сохранить настройки инструмента.',
       );
     }
   }
@@ -266,7 +283,10 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
       const drawings = chart.current?.exportDrawings();
       if (drawings !== undefined && selected)
         await chartRepository.saveDrawings(selected.id, drawings);
-      await trading?.finish(simulation?.getSnapshot().time);
+      await Promise.all([
+        trading?.finish(simulation?.getSnapshot().time),
+        waitForPreferenceWrites(),
+      ]);
       const persistenceError = trading?.getSnapshot().error;
       if (persistenceError) throw new Error(persistenceError);
       simulation?.destroy();
@@ -314,7 +334,10 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
         if (persistenceError) throw new Error(persistenceError);
       } else {
         const replay = simulation.exportCheckpoint();
-        const tradingState = await trading.checkpoint();
+        const [tradingState] = await Promise.all([
+          trading.checkpoint(),
+          waitForPreferenceWrites(),
+        ]);
         const sessionId = tradingState.snapshot.sessionId;
         const savedAt = Date.now();
         const participants = simulation.instruments?.slice();
@@ -327,6 +350,11 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
           trading: tradingState,
           timeframe,
           tradeVolume,
+          ...(participants && {
+            tradeVolumes: Object.fromEntries(
+              Array.from(tradeInputs, ([id, input]) => [id, input.volume]),
+            ),
+          }),
           drawings: simulationRepository.exportSessionDrawings(),
           savedAt,
         });
@@ -434,13 +462,14 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
         saved = candidate.saved;
       }
       const participants = saved.instruments ?? [saved.instrument];
-      for (const participant of participants) {
+      const currentInstruments = participants.map((participant) => {
         const item = items.find((item) => item.id === participant.id);
         if (!item || item.datasetId !== participant.datasetId)
           throw new Error(
             `Не удалось продолжить симуляцию. Инструмент ${participant.ticker} удалён или его CSV был заменён.`,
           );
-      }
+        return item;
+      });
       if (saved.instruments)
         validateSimulationInstruments(saved.settings, participants);
       else validateSimulationSettings(saved.settings, saved.instrument);
@@ -461,6 +490,11 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
         tradingHistory,
         saved.trading,
       );
+      const settingsByInstrument = configureTrading(
+        nextTrading,
+        currentInstruments,
+        saved,
+      );
       // Prepare the actual replay page before consuming the saved state.
       await next.start();
       if (next.getSnapshot().status === 'error')
@@ -474,16 +508,7 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
         saved.trading.snapshot.activeInstrumentId ?? saved.instrument.id,
       );
       setTimeframe(saved.timeframe);
-      setTradeVolume(saved.tradeVolume);
-      const values = saved.trading.pointValues ?? {
-        [saved.instrument.id]: saved.trading.pointValuePer001,
-      };
-      setPointValues((current) => {
-        const updated = new Map(current);
-        for (const [id, value] of Object.entries(values))
-          updated.set(id, String(value));
-        return updated;
-      });
+      setTradeInputs(settingsByInstrument);
       setDrawingSeed(saved.drawings);
       setSimulationInstrument(saved.instrument);
       setTrading(nextTrading);
@@ -792,13 +817,12 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
                           onSuspend={() => void suspendSimulation()}
                           busy={sessionBusy}
                         />
-                        {activeTrading && (
+                        {activeTrading && inputs && (
                           <TradingControls
+                            key={selected.id}
                             engine={activeTrading}
-                            volume={tradeVolume}
-                            onVolumeChange={setTradeVolume}
-                            pointValue={pointValue}
-                            onPointValueChange={updatePointValue}
+                            inputs={inputs}
+                            onChange={updateTradeInput}
                           />
                         )}
                       </>
@@ -879,6 +903,7 @@ export default function App({ footerActions }: { footerActions?: ReactNode }) {
                 ) : selected ? (
                   <MarketChart
                     ref={chart}
+                    zoom={chartZoom}
                     key={`${selected.id}:${selected.datasetId}`}
                     instrument={selected}
                     timeframe={timeframe}

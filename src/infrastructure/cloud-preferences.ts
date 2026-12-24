@@ -3,10 +3,16 @@ import { apiRequest, getJson } from './cloud-api';
 export interface CloudPreferences {
   timeZone?: string;
   pointValues?: Record<string, string>;
+  tradeVolumes?: Record<string, string>;
 }
 
 let preferences: CloudPreferences = {};
 let pendingWrite = Promise.resolve();
+
+/** Edits report their own errors. A failed edit must not block saving the session. */
+export function waitForPreferenceWrites() {
+  return Promise.allSettled([pendingWrite]);
+}
 
 /** Called before rendering App so synchronous controls start from server values. */
 export async function initializeCloudPreferences(): Promise<void> {
@@ -31,6 +37,7 @@ export function saveCloudPreferences(change: CloudPreferences): Promise<void> {
         ...preferences,
         ...change,
         pointValues: { ...preferences.pointValues, ...change.pointValues },
+        tradeVolumes: { ...preferences.tradeVolumes, ...change.tradeVolumes },
       };
     });
   pendingWrite = write;

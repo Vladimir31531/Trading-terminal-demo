@@ -2,6 +2,14 @@ import { describe, expect, test } from 'bun:test';
 import { formatPriceDistance, priceDistance } from '../src/chart/ruler';
 
 describe('chart ruler distance', () => {
+  test('converts the quoted price distance to the instrument point size without rounding the percent', () => {
+    const gold = priceDistance(4120.684, 4121.618, 0.001, 0.1);
+    expect(gold.points).toBeCloseTo(9.34, 8);
+    expect(gold.percent).toBeCloseTo((0.934 / 4120.684) * 100, 12);
+    expect(formatPriceDistance(gold)).toBe('9,34 п. / 0,0227%');
+    expect(priceDistance(101, 102, 1, 10).points).toBeCloseTo(0.1);
+  });
+
   test('measures the supplied prices in minimum price units', () => {
     const result = priceDistance(4120.684, 4121.618, 0.001);
     expect(result.points).toBe(934);

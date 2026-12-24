@@ -37,6 +37,22 @@ function numberParam(value: string | null): number | undefined {
   return result;
 }
 
+function instrumentValues(values: unknown, label: string) {
+  if (values === undefined) return {};
+  if (!values || typeof values !== 'object' || Array.isArray(values))
+    throw new HttpError(400, 'Некорректные настройки инструментов.');
+  for (const [key, value] of Object.entries(values)) {
+    if (
+      !key ||
+      typeof value !== 'string' ||
+      !Number.isFinite(Number(value)) ||
+      Number(value) <= 0
+    )
+      throw new HttpError(400, `${label} — число больше нуля.`);
+  }
+  return values;
+}
+
 async function preferences(request: Request, sql: SQL, owner: string) {
   if (request.method === 'PUT') {
     const data = await readBody(request);
@@ -49,30 +65,22 @@ async function preferences(request: Request, sql: SQL, owner: string) {
         throw new HttpError(400, 'Некорректный часовой пояс.');
       }
     }
-    const values = data.pointValues ?? {};
-    if (!values || typeof values !== 'object' || Array.isArray(values))
-      throw new HttpError(400, 'Некорректные цены пункта.');
-    for (const [key, value] of Object.entries(values)) {
-      if (
-        !key ||
-        typeof value !== 'string' ||
-        !Number.isFinite(Number(value)) ||
-        Number(value) <= 0
-      )
-        throw new HttpError(400, 'Цена пункта должна быть числом больше нуля.');
-    }
-    await sql`INSERT INTO terminal_preferences (owner_id, time_zone, point_values)
-      VALUES (${owner}, ${data.timeZone ?? 'Europe/Chisinau'}, ${values}::jsonb)
+    const values = instrumentValues(data.pointValues, 'Цена пункта');
+    const volumes = instrumentValues(data.tradeVolumes, 'Объём сделки');
+    await sql`INSERT INTO terminal_preferences (owner_id, time_zone, point_values, trade_volumes)
+      VALUES (${owner}, ${data.timeZone ?? 'Europe/Chisinau'}, ${values}::jsonb, ${volumes}::jsonb)
       ON CONFLICT (owner_id) DO UPDATE SET
         time_zone = CASE WHEN ${data.timeZone !== undefined} THEN EXCLUDED.time_zone ELSE terminal_preferences.time_zone END,
-        point_values = terminal_preferences.point_values || EXCLUDED.point_values`;
+        point_values = terminal_preferences.point_values || EXCLUDED.point_values,
+        trade_volumes = terminal_preferences.trade_volumes || EXCLUDED.trade_volumes`;
   } else if (request.method !== 'GET')
     throw new HttpError(405, 'Метод не поддерживается.');
   const [row] =
-    await sql`SELECT time_zone, point_values FROM terminal_preferences WHERE owner_id = ${owner}`;
+    await sql`SELECT time_zone, point_values, trade_volumes FROM terminal_preferences WHERE owner_id = ${owner}`;
   return json({
     timeZone: row?.time_zone ?? 'Europe/Chisinau',
     pointValues: row?.point_values ?? {},
+    tradeVolumes: row?.trade_volumes ?? {},
   });
 }
 

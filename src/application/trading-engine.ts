@@ -195,10 +195,20 @@ export class TradingEngine {
     this.publish();
   }
 
-  setPointValuePer001(value: number, instrumentId = this.instrument.id): void {
+  setPointValuePer001(
+    value: number,
+    instrumentId = this.instrument.id,
+    pointSize?: number,
+  ): void {
     if (!Number.isFinite(value) || value <= 0)
       throw new Error('Цена пункта должна быть числом больше нуля.');
-    this.requireInstrument(instrumentId).pointValuePer001 = value;
+    const instrument = this.requireInstrument(instrumentId);
+    if (pointSize !== undefined) {
+      if (!Number.isFinite(pointSize) || pointSize <= 0)
+        throw new Error('Размер пункта должен быть числом больше нуля.');
+      instrument.pointSize = pointSize;
+    }
+    instrument.pointValuePer001 = value;
     this.snapshot.orders = this.snapshot.orders.map((order) =>
       order.instrumentId === instrumentId && order.status === 'open'
         ? { ...order, profit: this.profit(order, order.currentPrice) }
