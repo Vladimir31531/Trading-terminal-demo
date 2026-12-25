@@ -1,7 +1,10 @@
 import { describe, expect, test } from 'bun:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import type { SimulationScheduler } from '../src/application/simulation-engine';
 import { SimulationEngine } from '../src/application/simulation-engine';
 import { TradingEngine } from '../src/application/trading-engine';
+import { TradingPanel } from '../src/components/TradingPanel';
 import type { Candle, Instrument } from '../src/domain/market';
 import type {
   BalanceHistoryEntry,
@@ -321,6 +324,143 @@ describe('multi-instrument trading on one clock', () => {
     simulation.destroy();
   });
 
+  test.each(['playing', 'paused'])(
+    'closes a background position on the first click between quotes while %s',
+    async (status) => {
+      const { simulation, trading, frames, closedTrades } = createHarness(
+        1000,
+        'multi',
+        [quotes[0], { ...quotes[1], time: 102 }],
+      );
+      await simulation.start();
+      trading.selectInstrument('instrument-2');
+      trading.openMarket('buy', 0.02);
+      trading.selectInstrument('instrument-1');
+      frames.advance(1000);
+      if (status === 'paused') simulation.pause();
+      const panel = renderToStaticMarkup(
+        createElement(TradingPanel, { engine: trading, onEdit: () => {} }),
+      );
+      const button = panel.match(
+        /<button[^>]+aria-label="Закрыть сделку"[^>]*>/,
+      )?.[0];
+      expect(button).toBeDefined();
+      expect(button).not.toContain(' disabled=');
+      trading.closeOrder(trading.getSnapshot().orders[0].id);
+      expect(simulation.getSnapshot()).toMatchObject({
+        time: 101,
+        status: 'paused',
+      });
+      expect(trading.getSnapshot().orders).toHaveLength(0);
+      expect(trading.getSnapshot().pendingTradeReviews).toHaveLength(1);
+      await approveReviews(trading);
+      expect(closedTrades).toHaveLength(1);
+      expect(closedTrades[0]).toMatchObject({
+        ticker: 'SECOND',
+        closedAt: 101,
+        exitPrice: 200,
+        closeReason: 'manual',
+        profit: 0,
+      });
+      simulation.destroy();
+    },
+  );
+
+  test('a limit submitted between quotes waits for the next real tick of its instrument', async () => {
+    const { simulation, trading, frames } = createHarness(1000, 'multi', [
+      quotes[0],
+      { ...quotes[1], time: 102 },
+    ]);
+    await simulation.start();
+    trading.selectInstrument('instrument-2');
+    frames.advance(1000);
+    expect(trading.getSnapshot().currentPrice).toBeUndefined();
+    expect(() => trading.openMarket('buy', 0.01)).toThrow();
+    expect(() => trading.placeLimit('buy', 201, 0.01)).toThrow();
+    trading.placeLimit('sell', 201, 0.01);
+    expect(trading.getSnapshot().orders[0]).toMatchObject({
+      status: 'pending',
+      currentPrice: 200,
+      placedAt: 101,
+    });
+    expect(trading.getSnapshot().markers).toHaveLength(0);
+    frames.advance(1000);
+    expect(trading.getSnapshot().markers[0]).toMatchObject({
+      phase: 'open',
+      time: 102,
+      price: 201,
+      instrumentId: 'instrument-2',
+    });
+    simulation.destroy();
+  });
+
+  test('a manual click settles the newest tick once, even when it triggers a stop', async () => {
+    const { simulation, trading, frames, candles, closedTrades } =
+      createHarness();
+    candles[1] = { time: 101, open: 100, high: 102, low: 99, close: 102 };
+    await simulation.start();
+    trading.openMarket('buy', 0.01);
+    trading.openMarket('sell', 0.01);
+    const [buy, sell] = trading.getSnapshot().orders;
+    trading.setProtection(buy.id, 'stopLoss', 99.5);
+    // Simulate a click just before the next animation frame is delivered.
+    frames.now = () => 1000;
+    trading.closeOrder(buy.id);
+    await approveReviews(trading);
+    trading.closeOrder(sell.id);
+    await approveReviews(trading);
+    expect(
+      closedTrades.map(({ closeReason, exitPrice }) => [
+        closeReason,
+        exitPrice,
+      ]),
+    ).toEqual([
+      ['stop-loss', 99.5],
+      ['manual', 102],
+    ]);
+    simulation.destroy();
+  });
+
+  test('no limit reference before the first or after the last quote', async () => {
+    const { simulation, trading, frames } = createHarness(1000, 'multi', [
+      quotes[1],
+    ]);
+    await simulation.start();
+    trading.selectInstrument('instrument-2');
+    expect(() => trading.placeLimit('buy', 199, 0.01)).toThrow();
+    frames.advance(1000);
+    expect(trading.getSnapshot().currentPrice).toBe(202);
+    frames.advance(1000);
+    expect(trading.getSnapshot().lastPrices?.['instrument-2']).toBeUndefined();
+    simulation.destroy();
+  });
+
+  test('an older paused checkpoint can place a limit and close at the last order price', async () => {
+    const {
+      simulation,
+      trading,
+      frames,
+      session,
+      instrument,
+      history,
+      closedTrades,
+    } = createHarness(1000, 'multi', [quotes[0], { ...quotes[1], time: 102 }]);
+    await simulation.start();
+    trading.selectInstrument('instrument-2');
+    trading.openMarket('buy', 0.01);
+    frames.advance(1000);
+    simulation.pause();
+    const saved = await trading.checkpoint();
+    delete saved.snapshot.lastPrices;
+    const restored = TradingEngine.restore(session, instrument, history, saved);
+    restored.placeLimit('buy', 190, 0.01);
+    restored.closeOrder(saved.snapshot.orders[0].id);
+    await approveReviews(restored);
+    expect(closedTrades[0]).toMatchObject({ exitPrice: 200, closedAt: 101 });
+    expect(restored.getSnapshot().orders[0].status).toBe('pending');
+    simulation.destroy();
+  });
+
   test('persists the selected instrument and gaps without leaking quotes or resetting point values', async () => {
     const {
       simulation,
@@ -338,9 +478,6 @@ describe('multi-instrument trading on one clock', () => {
     trading.openMarket('buy', 0.01);
     frames.advance(1000);
     expect(trading.getSnapshot().currentPrice).toBeUndefined();
-    expect(() =>
-      trading.closeOrder(trading.getSnapshot().orders[0].id),
-    ).toThrow('Нет текущей цены');
     expect(simulation.getSnapshot().status).toBe('playing');
     simulation.pause();
     const cursor = simulation.exportCheckpoint();
@@ -361,12 +498,18 @@ describe('multi-instrument trading on one clock', () => {
     await replay.start();
     expect(resumed.getSnapshot().activeInstrumentId).toBe('instrument-2');
     expect(() => resumed.openMarket('buy', 0.01)).toThrow();
-    expect(() => resumed.placeLimit('sell', 210, 0.01)).toThrow();
+    resumed.placeLimit('sell', 210, 0.01);
+    expect(resumed.getSnapshot().orders[1]).toMatchObject({
+      ticker: 'SECOND',
+      currentPrice: 200,
+      status: 'pending',
+    });
+    resumed.closeOrder(resumed.getSnapshot().orders[1].id);
     expect(() => resumed.selectInstrument('unrelated')).toThrow();
     resumed.selectInstrument('instrument-1');
     resumed.placeLimit('buy', 99, 0.01);
     expect(resumed.getSnapshot().orders[1]).toMatchObject({
-      ticket: 2,
+      ticket: 3,
       ticker: 'TEST',
       currentPrice: 100,
     });

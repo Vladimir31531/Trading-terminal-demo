@@ -25,11 +25,12 @@ import type { SimulationEngine } from '../application/simulation-engine';
 import type { TradingEngine } from '../application/trading-engine';
 import type { Candle, Instrument, Timeframe } from '../domain/market';
 import { pricePrecision as decimalPlaces } from '../domain/price-precision';
-import type {
-  TradeOrder,
-  TradeProtection,
-  TradeSide,
-  TradingSnapshot,
+import {
+  limitReferencePrice,
+  type TradeOrder,
+  type TradeProtection,
+  type TradeSide,
+  type TradingSnapshot,
 } from '../domain/trading';
 import { bindChartGestures } from './chart-gestures';
 import { DaySeparators } from './day-separators';
@@ -84,14 +85,17 @@ export function handleTradeContextMenu({
   error,
 }: {
   event: MouseEvent;
-  snapshot: Pick<TradingSnapshot, 'finished' | 'currentPrice'>;
+  snapshot: Pick<
+    TradingSnapshot,
+    'finished' | 'currentPrice' | 'activeInstrumentId' | 'lastPrices'
+  >;
   bounds: Pick<DOMRect, 'left' | 'top' | 'width' | 'height'>;
   price: number | null;
   volume: number;
   open: (menu: ChartTradeMenu) => void;
   error: (message: string | undefined) => void;
 }): void {
-  const currentPrice = snapshot.currentPrice;
+  const currentPrice = limitReferencePrice(snapshot);
   if (snapshot.finished) return;
   event.preventDefault();
   if (currentPrice === undefined) {

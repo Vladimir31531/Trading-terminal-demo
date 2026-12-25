@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef } from 'react';
 import type { SimulationEngine } from '../application/simulation-engine';
 
+export const FAST_FORWARD_SPEED = 1000;
+
 /** Keyboard controls follow the active simulation across application pages. */
 export function useSimulationShortcuts(
   engine?: SimulationEngine,
@@ -48,7 +50,7 @@ export function useSimulationShortcuts(
       if (originalSpeed.current === undefined) {
         if (event.repeat) return;
         originalSpeed.current = engine.getSnapshot().speed;
-        engine.setSpeed(10_000);
+        engine.setSpeed(FAST_FORWARD_SPEED);
       }
       event.preventDefault();
     };

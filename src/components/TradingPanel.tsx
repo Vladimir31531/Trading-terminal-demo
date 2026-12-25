@@ -122,7 +122,8 @@ export function TradingPanel({ engine, onEdit }: Props) {
                     : numberFormat.format(order.takeProfit)}
                 </td>
                 <td>
-                  {state.currentPrices &&
+                  {order.status === 'pending' &&
+                  state.currentPrices &&
                   state.currentPrices[order.instrumentId] === undefined
                     ? '—'
                     : numberFormat.format(order.currentPrice)}
@@ -144,11 +145,6 @@ export function TradingPanel({ engine, onEdit }: Props) {
                     variant="ghost"
                     size="icon-xs"
                     className="trade-close"
-                    disabled={
-                      order.status === 'open' &&
-                      state.currentPrices !== undefined &&
-                      state.currentPrices[order.instrumentId] === undefined
-                    }
                     aria-label={
                       order.status === 'pending'
                         ? 'Отменить ордер'

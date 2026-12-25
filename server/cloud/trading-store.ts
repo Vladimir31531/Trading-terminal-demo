@@ -517,6 +517,7 @@ function checkpointValue(value: unknown, legacy = false): SavedSimulation {
     const activeId = id(snapshot.activeInstrumentId);
     const values = object(trading.pointValues);
     const prices = object(snapshot.currentPrices ?? {});
+    const lastPrices = object(snapshot.lastPrices ?? {});
     check(
       byId.has(activeId) &&
         Object.keys(values).length === instruments.length &&
@@ -527,16 +528,20 @@ function checkpointValue(value: unknown, legacy = false): SavedSimulation {
       'Некорректные цены пункта инструментов.',
     );
     check(
-      Object.entries(prices).every(([key, value]) => {
-        const item = byId.get(key);
-        return (
-          item &&
-          item.firstTime <= (replay.time as number) &&
-          Math.ceil(item.lastTime) >= (replay.time as number) &&
-          finite(value) &&
-          value > 0
-        );
-      }) && prices[activeId] === snapshot.currentPrice,
+      Object.keys(lastPrices).every((key) => !Object.hasOwn(prices, key)) &&
+        [...Object.entries(prices), ...Object.entries(lastPrices)].every(
+          ([key, value]) => {
+            const item = byId.get(key);
+            return (
+              item &&
+              item.firstTime <= (replay.time as number) &&
+              Math.ceil(item.lastTime) >= (replay.time as number) &&
+              finite(value) &&
+              value > 0
+            );
+          },
+        ) &&
+        prices[activeId] === snapshot.currentPrice,
       'Некорректные котировки инструментов.',
     );
   }

@@ -108,12 +108,30 @@ export interface TradingSnapshot {
   activeInstrumentId?: string;
   /** Quotes at currentTime keyed by instrument ID. A gap has no entry. */
   currentPrices?: Record<string, number>;
+  /** Last observed closes during gaps. Only used to position pending limits. */
+  lastPrices?: Record<string, number>;
   orders: TradeOrder[];
   markers: TradeMarker[];
   /** Absent in checkpoints created before trade characteristics were introduced. */
   pendingTradeReviews?: PendingTradeReview[];
   error?: string;
   finished: boolean;
+}
+
+export function limitReferencePrice(
+  snapshot: Pick<
+    TradingSnapshot,
+    'currentPrice' | 'activeInstrumentId' | 'lastPrices'
+  >,
+): number | undefined {
+  const { currentPrice, activeInstrumentId, lastPrices } = snapshot;
+  if (currentPrice !== undefined) return currentPrice;
+  if (
+    activeInstrumentId &&
+    lastPrices &&
+    Object.hasOwn(lastPrices, activeInstrumentId)
+  )
+    return lastPrices[activeInstrumentId];
 }
 
 export interface TradingCheckpoint {

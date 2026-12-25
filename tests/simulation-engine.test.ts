@@ -8,6 +8,7 @@ import {
   SimulationEngine,
   type SimulationScheduler,
 } from '../src/application/simulation-engine';
+import { FAST_FORWARD_SPEED } from '../src/components/use-simulation-shortcuts';
 import type { Candle, HistoryPage, Instrument } from '../src/domain/market';
 import {
   aggregateReplayCandle,
@@ -664,6 +665,24 @@ describe('simulation engine', () => {
     frames.advance(500);
     expect(engine.getSnapshot().time).toBe(102);
     expect(engine.settings.speed).toBe(1);
+    engine.destroy();
+  });
+
+  test('the fast-forward shortcut advances one replay second per millisecond', async () => {
+    const frames = new Frames();
+    const engine = new SimulationEngine(
+      'dataset',
+      settings,
+      source(Array.from({ length: 250 }, (_, i) => candle(100 + i))).repository,
+      frames,
+    );
+    await engine.start();
+    engine.setSpeed(FAST_FORWARD_SPEED);
+    frames.advance(20);
+    expect(engine.getSnapshot().time).toBe(120);
+    engine.setSpeed(settings.speed);
+    frames.advance(1000);
+    expect(engine.getSnapshot().time).toBe(121);
     engine.destroy();
   });
 

@@ -1169,6 +1169,10 @@ integration('cloud trading history PostgreSQL transactions', () => {
     const stalePrice = structuredClone(saved);
     stalePrice.trading.snapshot.currentPrices = { gold: 4001 };
     stalePrice.trading.snapshot.currentPrice = 4001;
+    const expiredReference = structuredClone(saved);
+    expiredReference.trading.snapshot.lastPrices = { gold: 4001 };
+    const duplicateReference = structuredClone(saved);
+    duplicateReference.trading.snapshot.lastPrices = { silver: 4500 };
     const foreignCsv = {
       ...saved,
       instruments: [gold, { ...silver, datasetId: 'another' }],
@@ -1178,6 +1182,8 @@ integration('cloud trading history PostgreSQL transactions', () => {
     for (const invalid of [
       foreignOrder,
       stalePrice,
+      expiredReference,
+      duplicateReference,
       foreignCsv,
       invalidLot,
       foreignLot,
@@ -1187,6 +1193,11 @@ integration('cloud trading history PostgreSQL transactions', () => {
       });
     }
     expect(await store.getSavedSimulation(session.id)).toEqual(saved);
+    const betweenTicks = structuredClone(saved);
+    betweenTicks.trading.snapshot.currentPrices = {};
+    betweenTicks.trading.snapshot.lastPrices = { silver: 4000.5 };
+    await store.saveSimulation(betweenTicks);
+    expect(await store.getSavedSimulation(session.id)).toEqual(betweenTicks);
   });
 
   test('recovers one shared account across markets with instrument-scoped markers and point values', async () => {

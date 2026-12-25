@@ -6,6 +6,7 @@ import { validateSimulationSpeed } from '../domain/simulation';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
+import { FAST_FORWARD_SPEED } from './use-simulation-shortcuts';
 
 interface Props {
   engine: SimulationEngine;
@@ -130,7 +131,7 @@ export function SimulationControls({
             step="any"
             value={speed}
             aria-label="Скорость симуляции"
-            title="Удерживайте → вне полей ввода для ускорения до 10000×"
+            title={`Удерживайте → вне полей ввода для ускорения до ${FAST_FORWARD_SPEED}×`}
             aria-invalid={Boolean(speedError)}
             aria-describedby={speedError ? 'simulation-speed-error' : undefined}
             disabled={unavailable || busy}

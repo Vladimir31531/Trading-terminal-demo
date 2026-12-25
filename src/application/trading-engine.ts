@@ -4,6 +4,7 @@ import {
   type BalanceHistoryEntry,
   type ClosedTrade,
   calculateProfit,
+  limitReferencePrice,
   type PendingTradeReview,
   type ProtectionLevels,
   type TradeCloseReason,
@@ -122,8 +123,25 @@ export class TradingEngine {
       validatePrice(value, 'Цена пункта');
       trading.requireInstrument(id).pointValuePer001 = value;
     }
-    for (const order of snapshot.orders)
-      trading.requireInstrument(order.instrumentId);
+    for (const order of snapshot.orders) {
+      const { id, firstTime, lastTime } = trading.requireInstrument(
+        order.instrumentId,
+      );
+      // Older checkpoints kept the last price only on the order between ticks.
+      if (
+        session.instruments &&
+        !snapshot.lastPrices &&
+        trading.quote(id) === undefined &&
+        snapshot.currentTime >= firstTime &&
+        snapshot.currentTime <= Math.ceil(lastTime)
+      ) {
+        trading.snapshot.lastPrices ??= Object.create(null) as Record<
+          string,
+          number
+        >;
+        trading.snapshot.lastPrices[id] = order.currentPrice;
+      }
+    }
     if (session.instruments)
       trading.snapshot.currentPrice = trading.quote(trading.instrument.id);
     trading.ticket = nextTicket;
@@ -262,7 +280,7 @@ export class TradingEngine {
     this.assertActive();
     validatePrice(price, 'Цена лимитного ордера');
     validateVolume(volume);
-    const currentPrice = this.snapshot.currentPrice;
+    const currentPrice = limitReferencePrice(this.snapshot);
     if (currentPrice === undefined)
       throw new Error('Дождитесь первого изменения цены симуляции.');
     if (
@@ -355,15 +373,19 @@ export class TradingEngine {
       this.publish();
       return;
     }
-    this.requireOrderQuote(order);
     this.simulation?.pause();
-    // Settling the clock may have closed the position or advanced into a gap.
-    if (!this.snapshot.orders.some((item) => item.id === id)) return;
-    const price = this.requireOrderQuote(order);
+    // Settling the clock may have repriced or already closed this position.
+    const position = this.snapshot.orders.find((item) => item.id === id);
+    if (!position) return;
     this.snapshot.orders = this.snapshot.orders.filter(
       (item) => item.id !== id,
     );
-    this.recordClose(order, price, this.snapshot.currentTime, 'manual');
+    this.recordClose(
+      position,
+      position.currentPrice,
+      this.snapshot.currentTime,
+      'manual',
+    );
     this.publish();
   }
 
@@ -453,11 +475,20 @@ export class TradingEngine {
     this.snapshot.currentPrice = quotes.get(this.instrument.datasetId)?.close;
     if (this.session.instruments) {
       const prices: Record<string, number> = Object.create(null);
-      for (const { id, datasetId } of this.instruments.values()) {
+      let lastPrices: Record<string, number> | undefined;
+      for (const { id, datasetId, lastTime } of this.instruments.values()) {
         const candle = quotes.get(datasetId);
         if (candle) prices[id] = candle.close;
+        else if (time <= Math.ceil(lastTime)) {
+          const last = this.quote(id) ?? this.snapshot.lastPrices?.[id];
+          if (typeof last === 'number') {
+            lastPrices ??= Object.create(null) as Record<string, number>;
+            lastPrices[id] = last;
+          }
+        }
       }
       this.snapshot.currentPrices = prices;
+      this.snapshot.lastPrices = lastPrices;
     }
     if (!this.snapshot.orders.length) return;
 
@@ -611,13 +642,6 @@ export class TradingEngine {
     return prices && Object.hasOwn(prices, instrumentId)
       ? prices[instrumentId]
       : undefined;
-  }
-
-  private requireOrderQuote(order: TradeOrder): number {
-    const price = this.quote(order.instrumentId);
-    if (price === undefined)
-      throw new Error(`Нет текущей цены для ${order.ticker}.`);
-    return price;
   }
 
   private profit(order: TradeOrder, price: number): number {

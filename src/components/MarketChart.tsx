@@ -360,7 +360,7 @@ export function MarketChart({
                 ))}
             </fieldset>
           )}
-          {state.tradeMenu && tradingState.currentPrice !== undefined && (
+          {state.tradeMenu && !tradingState.finished && !outsideHistory && (
             <div
               className="trade-context-menu"
               role="menu"

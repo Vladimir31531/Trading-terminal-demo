@@ -5,6 +5,7 @@ function context(
   currentPrice?: number,
   price: number | null = 99,
   finished = false,
+  lastPrices?: Record<string, number>,
 ) {
   const host = new EventTarget();
   const menus: Parameters<
@@ -14,7 +15,12 @@ function context(
   host.addEventListener('contextmenu', (event) =>
     handleTradeContextMenu({
       event: event as MouseEvent,
-      snapshot: { currentPrice, finished },
+      snapshot: {
+        currentPrice,
+        finished,
+        activeInstrumentId: 'selected',
+        lastPrices,
+      },
       bounds: { left: 10, top: 20, width: 300, height: 200 },
       price,
       volume: 0.02,
@@ -46,6 +52,13 @@ describe('chart order context menu', () => {
     ]);
     expect(errors).toEqual([undefined]);
     expect(context(100, 101).menus[0].side).toBe('sell');
+  });
+
+  test('uses only the selected instrument’s last quote between ticks', () => {
+    const prices = { selected: 100, other: 95 };
+    expect(context(undefined, 99, false, prices).menus[0]?.side).toBe('buy');
+    expect(context(98, 99, false, prices).menus[0]?.side).toBe('sell');
+    expect(context(undefined, 99, false, { other: 95 }).menus).toEqual([]);
   });
 
   test('keeps native menus out of an active chart without a mapped price', () => {
